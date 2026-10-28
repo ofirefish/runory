@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { JumpHostIndicator } from "../../../features/profiles/JumpHostIndicator";
 import type { ServerProfile } from "../../../types/domain";
 import type { SessionState } from "../../../types/session";
+import { profileTimeMs } from "../../../lib/profile-time";
 import { Button } from "../../ui/button";
 
 /**
@@ -33,7 +34,7 @@ export function InspectorPanel({ profile, jumpProfile, state, connected, onNewTe
       <div><dt>{t("connection.port")}</dt><dd>{profile.port}</dd></div>
       <div><dt>{t("connection.username")}</dt><dd>{profile.username}</dd></div>
       <div><dt>{t("profile.authMethod")}</dt><dd>{t(profile.authMethod === "password" ? "profile.password" : "profile.privateKey")}</dd></div>
-      <div><dt>{t("inspector.lastConnected")}</dt><dd>{profile.lastConnectedAt ? new Date(profile.lastConnectedAt).toLocaleString() : "—"}</dd></div>
+      <div><dt>{t("inspector.lastConnected")}</dt><dd>{profile.lastConnectedAt ? new Date(profileTimeMs(profile.lastConnectedAt)).toLocaleString() : "—"}</dd></div>
     </dl></section>
     {profile.connectionRoute.type === "jumpHost" && <section className="inspector-jump-route"><h3>{t("profile.connectionRoute")}</h3>
       <div className="inspector-route-summary"><JumpHostIndicator className="inspector-route-mark" label={jumpIndicatorLabel} size={16} /><div><strong>{t("profile.routeJumpHost")}</strong><p>{t("inspector.jumpRouteDescription", { jumpHost: jumpName, target: profile.name })}</p></div></div>

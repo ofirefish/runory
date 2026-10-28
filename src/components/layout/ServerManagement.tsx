@@ -15,6 +15,7 @@ import { ServerProfileDetails } from "../../features/profiles/ServerProfileDetai
 import { useProfileGroupDrag } from "../../features/profiles/use-profile-group-drag";
 import { useCatalogStore } from "../../stores/catalog-store";
 import { useSessionStore } from "../../stores/session-store";
+import { profileTimeMs } from "../../lib/profile-time";
 import type { HostGroup, ServerProfile } from "../../types/domain";
 import type { CatalogImportSource } from "../../types/import";
 import { Button } from "../ui/button";
@@ -57,7 +58,7 @@ export function ServerManagement({ query, onQueryChange, onConnectProfile, onCre
   }, [refreshHostMenus]);
   const visibleProfiles = filterProfiles(groups, profiles, query);
   const ungroupedProfiles = visibleProfiles.filter((profile) => profile.groupId === null);
-  const recentProfiles = visibleProfiles.filter((profile) => profile.lastConnectedAt).sort((left, right) => new Date(right.lastConnectedAt ?? 0).getTime() - new Date(left.lastConnectedAt ?? 0).getTime());
+  const recentProfiles = visibleProfiles.filter((profile) => profile.lastConnectedAt).sort((left, right) => profileTimeMs(right.lastConnectedAt) - profileTimeMs(left.lastConnectedAt));
   const searching = query.trim().length > 0;
   const sortingEnabled = !searching && filter === "all";
   const shownCount = filter === "recent" ? recentProfiles.length : visibleProfiles.length;
