@@ -255,6 +255,29 @@ impl FleetCoordinatorV2 {
         Ok(())
     }
 
+    /// Completes the `Verifying` phase and closes the Fleet lifecycle to
+    /// `Succeeded` (or `Failed` if post-execution cross-target verification fails).
+    pub fn complete_verification(
+        run: &mut FleetRunV2,
+        verified: bool,
+        now_epoch_ms: u64,
+    ) -> Result<(), FleetCoordinatorError> {
+        if run.recovery_state != FleetRecoveryStateV2::Live
+            || run.state != FleetRunStateV2::Verifying
+        {
+            return Err(FleetCoordinatorError::InvalidState);
+        }
+        let target_state = if verified {
+            FleetRunStateV2::Succeeded
+        } else {
+            FleetRunStateV2::Failed
+        };
+        run.transition_to(target_state, now_epoch_ms)
+            .map_err(|_| FleetCoordinatorError::InvalidState)?;
+        run.updated_at_epoch_ms = now_epoch_ms;
+        Ok(())
+    }
+
     pub fn pause(
         run: &mut FleetRunV2,
         now_epoch_ms: u64,

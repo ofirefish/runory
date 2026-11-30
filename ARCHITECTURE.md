@@ -1,6 +1,6 @@
 # Runory Architecture
 
-> Current-state note: 本文的 SSH / SFTP / Operations / Deployment / Mobile / limited AI / Cloud 章节描述当前仓库基线。Phase 10A–10J 已在稳定 Core 之上增加 Agent Runtime、Native Tool Registry、版本化 ChangeSet、Approval / Verification / Rollback、Skills、只读 MCP、Multi-server Foundation、Production Hardening、Production Operations Packs、Incident Lifecycle 与 Production Qualification；无通用执行 IPC，现有稳定模块优先保留。
+> **Current-state note**: 本文定义 Runory 稳定基础设施底座（SSH / Jump / Bastion / SFTP / Operations / Deployment / Tunnels / Mobile / Optional Cloud）与下一代统一 **Agent V3** 架构（详见 `AGENT_ARCHITECTURE.md`）。历史 Phase 7/8 本地 AI、Phase 10 静态 Operations Pack / V1 Doctor 与 Runtime V2 PTY 单命令路径已废弃，将在 Agent V3 实施过程中统一退役清理。
 
 ## 1. 架构目标
 
@@ -546,51 +546,23 @@ Rust Core
 
 移动私钥导入由 Rust 打开系统文件选择器、读取和校验最多 1 MiB 的私钥，再直接写入移动端加密 CredentialVault。React 只接收不透明 `key_id` 和显示名称。移动端仓库使用 Argon2id 派生密钥和 AES-256-GCM 认证加密，避免 Android/iOS 交叉构建依赖原生 libsodium；Desktop 继续使用 Stronghold。Desktop 的不透明 Vault 解锁 Secret 由 Rust 写入当前 OS 用户的 Credential Manager、Keychain 或 Secret Service；旧 Vault 首次成功解锁后迁移，以后可在启动时自动解锁。Rust 会先执行只读运行时探测，因为编译进应用的系统存储后端在某些登录会话中仍可能不可用；此时 UI 回退到本次会话密码解锁。Android/iOS 仍保留主密码回退，直到移动 PlatformKeyStore 门禁完成；生物识别不向 React 返回 Vault Master Secret。
 
-## 26. AI Terminal
+## 26. Unified Session Transport & Agent V3
 
-AI 不能直接访问 russh：
+Agent V3（唯一权威规范见 `AGENT_ARCHITECTURE.md`）取代历史多轨 AI 实现（旧 Phase 7/8 AI、Phase 10 静态 Pack / V1 Doctor、Runtime V2 PTY 循环），以单一 Rust 编排内核承接全部单机与多机服务器运维需求。
 
-```text
-Local Assistant Provider
- ↓
-Typed AI Analysis Tool
- ↓
-Policy / Approval
- ↓
-Terminal Insert (no newline)
- ↓
-User explicitly runs command
-```
+### 26.1 Unified `SessionTransport`
 
-Phase 7 使用可替换的 Rust `AiAssistantProvider`，当前实现为确定性、本地、可审计的规则提供器，不需要网络、账户或 API Key。React 只提交用户意图并渲染结构化结果；风险、用途、诊断代码和安全命令模板均由 Rust 生成。
-
-`ServerSession` 为诊断维护最多 32 KiB 的易失终端尾部上下文。该缓冲不进入 Zustand、React State、日志或持久化仓库，IPC 只返回诊断和建议，不返回原始上下文。AI 建议不能调用 `ExecChannel`；用户确认后仅通过现有 `TerminalChannel` 插入文本，且不附加回车。
-
-### 26.1 有限类型化 AI Plan（Implemented）
-
-Phase 8 不把 Phase 7 的文本建议升级成任意 Shell，而是增加独立的、由用户构造工具步骤的类型化执行链：
+为消除直连 SSH、跳板机与堡垒机（JumpServer / Teleport / Boundary）的能力割裂，所有 Agent 原语与远程操作统一通过 `SessionTransport` 抽象工作：
 
 ```text
-React Plan Builder
- ↓ AiPlanRequest (typed tools only)
-AiAgentService (Rust, in-memory plan)
- ↓ Policy risk + per-step approval
-AiToolExecutor
- ├── DashboardService
- ├── OperationsService
- ├── bounded SftpChannel read/write
- └── fixed TerminalPreset → ExecChannel
- ↓
-ServerSession
+SessionTransport (Direct SSH | Single-Hop Jump Host | Bastion)
+├── TerminalChannel (interactive xterm PTY — raw bytes never persisted)
+├── ExecChannel     (isolated non-interactive command execution with real exit_code)
+├── SftpChannel     (structured file read/patch/write with snapshots)
+└── TransportCapabilities (supports_exec_channel / supports_sftp / pty_fallback / max_concurrent_exec)
 ```
 
-支持 `terminal.exec`、`file.read`、`file.write`、`system.metrics`、`process.list`、`docker.list`、`docker.restart`、`nginx.test`、`nginx.reload`。其中 `terminal.exec` 的 IPC 只接受 `AiTerminalPreset` 枚举，不接受命令字符串；Docker 与 Nginx 调用既有 Domain Service。
-
-一个计划最多覆盖 10 个活动 Session、包含 12 个工具模板。每个展开后的步骤拥有独立状态和审批，不能批量越过 Policy。计划只在内存中保存；`file.write` 内容不进入公开 Plan，执行后从内存移除。`ai-audit.json` 通过 Repository + Atomic Write 持久化最多 2000 条执行元数据，不记录 Goal、文件内容、命令输出或 Terminal Context。
-
-该 Phase 8 实现本身不是 `AGENTIC.md` 所定义的 Agent Runtime，也不包含统一 Tool Registry、版本化 ChangeSet、Skills 或 MCP；这些能力由后续 Phase 10 模块通过 Adapter 复用稳定服务，而不是改名或替换本节与 SSH Core。
-
-## 26.2 Optional Cloud Foundation
+### 26.2 Optional Cloud Foundation
 
 Phase 9 使用 Supabase Auth 邮箱登录与 Postgres RLS，但 Local-only 始终是默认可用路径：
 
@@ -620,168 +592,52 @@ Rust 在接受在线结果和每次离线复用时都重新验证完整签名、
 
 `private.prune_audit_records(retention_days)` 提供 30–3650 天的特权保留函数，不向客户端开放。Migration 启用 Supabase Cron 并创建 `runory-audit-retention-daily`：每天 03:17 UTC 清理最多 10,000 条超过 180 天的 Audit，使用 `(occurred_at, id)` 索引与 `FOR UPDATE SKIP LOCKED` 避免无界删除和并发等待。`cron` schema 不授予 Data API 客户端 USAGE。
 
-## 26.3 Future Agentic Extension
+## 27. Agent V3 Engine
 
-详细规范见 `AGENTIC.md`。未来新增结构位于现有 Domain Service 之上，Agent 不得成为 SSH Core 的旁路：
-
-Phase 10A–10G 已落地在稳定 Domain Service 之上：`NativeToolExecutionService` 强制执行 Policy、审批上下文、执行前后 Audit、Timeout 与 Cancellation；`AgentRuntimeService` 只从结构化非秘密信号生成 Diagnosis，原始远端内容保留为 Untrusted Evidence；ChangeSet 审批绑定精确 Version。Skills 只能约束调查流程，MCP 第一版仅接受逐项启用的只读 Tool，并使用 Vault Token 与独立 sanitized Audit。Registry 不作为通用 Tauri Tool command 暴露。
-
-Production Hardening 增加两个不扩大权限的边界：`ChangeSetService` 在副作用前持久化无内容执行元数据，恢复时强制失效审批并把未完成事务标记为 `Interrupted`；`McpGateway` 以双协议适配器支持现代 `2026-07-28` 无状态 Streamable HTTP 和旧版初始化会话，Session ID 仅驻留内存。Agentic 主视图与 Doctor / ChangeSet / Integrations / Legacy 子视图按需加载，React 仍只通过业务 IPC 请求 Rust Runtime。
-
-Phase 10G 的 Multi-server 写入继续复用单目标 ChangeSet，不新建旁路执行器：
+详细规范见 `AGENT_ARCHITECTURE.md`。
 
 ```text
-FleetExecutionService
- ├── Approval Binding (fleet version + exact targets + target ChangeSet versions)
- ├── Strategy (Sequential / Parallel / Canary / Rolling Batch)
- ├── Failure Policy (Stop / Pause / Continue / Rollback)
- ├── Fleet Verification (target-local / cross-target / service-level)
- └── content-free Fleet Audit / Recovery Metadata
-              ↓
-ChangeSetService (per target)
-              ↓
-NativeToolExecutionService → Policy / Audit → existing Domain Service
+React Agent UI (Desktop Panel / Focus Workspace / Mobile Drawer / Workspace Hooks)
+  ↕ Narrow Business Commands + Cancellable Event/SSE Channel
+Rust Agent V3 Controller (Single-Target & Multi-Server Fleet DAG)
+  ├── ModelGateway V3 (Native Tool Calling / SSE Streaming / Reasoning & Local Models)
+  ├── Context & WorkingFacts Engine (Real Token Budget / Compaction / Artifact Refs)
+  ├── SkillRegistry (Domain Playbooks — Soft Prompt Guidance Only)
+  ├── McpGateway (stdio + Streamable HTTP — Full Schema + Unified Policy)
+  ├── Shell AST Risk Engine + Local AgentPolicyService + CloudPolicyService(AiExecute)
+  ├── Remediation Plan / ChangeSet Engine (Ordered Steps / Diff / Precondition / Rollback)
+  ├── Semantic Field-Level Secret Redactor + Ephemeral Session Store (Auto-Purged)
+  ├── Content-Free Audit Recorder (Durable)
+  └── 5 Universal Execution Primitives
+        ├── exec.run (ExecChannel + exact exit_code; guarded sentinel fallback if needed)
+        ├── fs.read / fs.patch / fs.write (SFTP Diff / SHA-256 / Backup / Rollback)
+        ├── artifact.inspect (search / read / tail over ephemeral large outputs)
+        ├── privilege.elevate (sudo -n detection / transient zeroized sudo -S prompt)
+        └── verify.wait (delayed anti-respawn & health verification)
+               ↓
+        SessionTransport (Direct / JumpHost / Bastion)
 ```
 
-Production Parallel All 由 Rust 拒绝，默认 `Sequential + Pause for Review`。每个 Target 的 Pending / Executing / Succeeded / Failed / RolledBack / RollbackFailed 独立保存；重启后 Fleet 审批失效且执行中状态变为 Interrupted。
+关键架构语义：
 
-Phase 10H 增加 `IncidentService`，不增加执行旁路。Operations Pack 经 `NativeToolExecutionService` 调查并聚合 Evidence；Repair Plan 只能绑定既有精确版本 ChangeSet/Fleet，再进入原 Approval/Execute/Verify/Rollback 链。Incident 不持有 Credential。
-
-Phase 10I 为 `IncidentService` 增加本机 Repository，但只保存 content-free lifecycle metadata。运行时 Evidence 保留完整 `ToolResult`；持久层与 Audit Export 仅保留 Evidence ID、Target、Tool source、success/error code 与确定性 scalar comparison。恢复记录不能还原远端正文，进行中状态 fail-safe 转为 `Interrupted`。
-
-Phase 10J 不增加生产 Command。它把 Incident Repository schema 提升到 v2，对 v1 做受控迁移，并在加载前验证完整 target/evidence/comparison/ChangeSet 引用图。任何损坏均保留原文件并 fail-closed。三节点 OpenSSH fault-lab 位于测试边界，生产 Runtime 仍只看到普通 `ServerSession`。
-
-Phase 10K 在 Agent Runtime 内增加性能控制面，不增加 Tool 权限：
-
-```text
-Task Intent → Context Budget / Freshness → Context Snapshot
-                                      ↓
-Read Plan → Dedup → target-scoped TTL Cache → risk-grouped Parallel Reads
-                                      ↓
-Projection / Compaction → ModelProvider Capability → Diagnosis
-                                      ↓
-AgentRunMetrics / sanitized Tool Audit
-
-Approved ChangeSet → uncached Typed Preconditions → sequential Write
-                  changed └→ invalidate approval + stop
-                  success └→ invalidate target observation cache → Verify
-```
-
-Cache 与 Dedup 只服务 Investigation Observation。Precondition 与 Verification 始终重新执行 Native Typed Tool；任何 Model 路由都不能改变 Tool Registry、Risk、Approval 或 target scope。
-
-```text
-Native Typed Investigation
-          ↓
-Live Incident (bounded remote evidence)
-          ├── exact ChangeSet/Fleet binding → existing execution pipeline
-          ├── Operator Handoff / guarded Closure
-          └── content-free Repository / Sanitized Export
-```
-
-```text
-Model Provider
- ↓
-Agent Runtime
- ↓
-Native / MCP Tool Adapter
- ↓
-Tool Registry
- ↓
-Policy / Risk
- ↓
-Approval / ChangeSet（写操作）
- ↓
-existing Domain Service
- ↓
-ServerSession
-```
-
-Agentic Core 的目标边界包括 Agent Runtime、Context Manager、Tool Registry、Policy Engine、Approval Engine、ChangeSet Engine、Verification / Rollback、Audit Recorder、Skill Engine，以及后置的 MCP Client。
-
-服务器核心能力保持 Native Typed Tool：`system.*`、`service.*`、`file.*`、`network.*`、`http.*`、`nginx.*`、`docker.*`。MCP 用于扩展服务器之外的上下文，不替代 SSH / SFTP Core。
-
-任何 Agent 产生的远程状态修改默认遵循：`Diagnosis → Plan → ChangeSet → Approval → Execute → Verify → Commit / Rollback`。第一阶段 Agent 只做 Read-only Server Doctor，不具备远程写能力。
-
-推荐目录是目标边界而不是迁移要求；不得为了匹配目录树批量移动现有模块，也不得直接把现有 `AiAgentService` 改名冒充完整 Agent Runtime。
-
-## 27. Agent Runtime V2
-
-详细规范见 `AGENT_RUNTIME_V2.md`。
-
-Runtime V2 将 Agent orchestration 从固定 Plan / Command Queue 升级为单命令提案驱动、可中断、可恢复的运行时：
-
-```text
-User Goal
- ↓
-Agent Controller
- ↓
-Context Manager
- ↓
-Reasoner
- ↓
-AgentDecision::CommandProposal
- ↓
-Rust Command Validation + Risk / Mutability
- ↓
-Exact Approval Binding
- ↓
-AwaitingApproval → Run / Cancel
- ↓
-AgentCommandExecutionService
- ↓
-ServerSessionManager interactive Terminal writer
- ↓
-Terminal Channel → xterm（原始显示）
- ↓
-Rust bounded / redacted capture → Observation
- └────────────────────→ Reasoner
-```
-
-关键语义：
-
-- 每轮基于最新 Observation 最多提议一条非交互式 Linux 命令，不预生成 command queue。
-- 每条命令均须用户明确审批；Rust 的 Risk / Mutability 标签不授予自动执行权限，Critical 命令 fail-closed。
-- 命令失败或 Cancel 是 Observation，不自动结束 AgentRun。
-- Approval / AskUser 是正式 Interrupt。
-- Approve / Reject 后 Resume 同一个 AgentRun。
-- 审批绑定 exact command hash、run、target、session 与 policy snapshot。
-- Rust 通过 `AgentEvent` 流向 React；React 只渲染 Timeline，不执行 Shell、不写 PTY。批准后的 PTY 写入由 Rust Runtime 完成。
-- 原始命令流只通过 Terminal Channel 到 xterm；AgentEvent 可携带单次命令最多 8 KiB 的脱敏结果预览。命令卡显示状态、耗时与预览，下一轮 Reasoner 的分析作为独立结论卡。
-- `AwaitingApproval`、`AwaitingUser` 支持 durable checkpoint。
-- 写入/Unknown command 后必须追加一次成功的审批只读验证，才能 Final；既有结构化 Repair 继续复用 ChangeSet / Verification / Rollback。
-- Phase 10K Context Budget / Freshness / Cache / Compaction 继续复用。
-
-推荐对象：
-
-```text
-AgentRun
-AgentEvent
-AgentCheckpoint
-AgentDecision
-CommandProposal
-CommandApproval
-CommandOutcome
-Observation
-WorkingFact
-ApprovalRequest
-ToolArtifact
-```
-
-Agent Runtime 复杂状态建议使用 SQLite；普通 Host/Profile 配置继续遵循现有 Repository 设计。
+- **只读自治 + 变更受控**：经 Shell AST 证明纯只读且策略允许的探测（`L0`/`L1`）自动并行或迭代执行；所有状态变更与无法证明只读的 `Unknown` 动作（`L2`）必须经精确绑定审批；系统级毁灭操作（`L3`）硬拒绝。支持切换 `Strict` 与 `Ask-Only` 模式。
+- **异步非阻塞生命周期**：所有用户动作均异步驱动，独立 `pause`/`cancel` 信号即时响应；人类等待期间暂停预算计时；SSH 重连支持安全 rebind 并失效旧写审批。
+- **多机协同（Fleet V3）**：建立在同一套控制器与原语之上，支持动态多阶段 DAG、跨机结构化 `WorkingFacts` 共享、统一审批收件箱与生产串行保护（依据 `ServerProfile.environment`）。
+- **易失会话直接清理**：Agent 对话记录、观测输出与大输出 Artifact 仅驻留会话期，关闭标签页、新建对话或应用退出/启动时直接清理；磁盘仅保留非秘密配置与无内容结构化合规审计日志。
 
 ## 28. Architecture Invariants
 
-1. Secret 不进入 Profile JSON。
-2. Terminal Output 不进入 React Global State。
-3. UI 不拥有 SSH Transport。
+1. Secret 永不进入 Profile JSON、模型上下文、事件流、日志或持久审计。
+2. 交互式 Terminal Output 不进入 React Global State，且永不持久化。
+3. React 不拥有 SSH Transport、Shell 执行、PTY 注入或策略判定权。
 4. Host Verification 不得全局关闭。
 5. Rust 返回 Stable Error Code，UI 负责翻译。
-6. Service 不直接依赖 JSON。
-7. ServerSession 不等于永久的一对一 Terminal Tab。
-8. Core 不依赖 Node.js。
-9. Capability Least Privilege。
-10. V2 Command 必须经过 Rust validation、Policy、exact Approval，并由 Rust 写入绑定 `ServerSession` 的 interactive Terminal；其它 Agentic 子系统继续经过 Tool Registry 与正常 Domain Service。
-11. Agent 不拥有 Credential / Vault Secret。
-12. 所有 Agent Write Operation 默认进入 ChangeSet。
-13. Skill / MCP 不得绕过 Tool Permission。
-14. Remote / MCP / Terminal Content 都属于 Untrusted Data。
+6. 业务 Service 通过 Repository 抽象持久化，不直接散落读写本地文件。
+7. SessionTransport 独立于 Terminal Tab，并统一覆盖 Direct / JumpHost / Bastion。
+8. Core 不依赖 Node.js，保持 Desktop 与 Mobile 共同可编译与可用。
+9. Capability Least Privilege；不暴露通用任意执行 IPC。
+10. Agent V3 命令必须经过真实 Shell AST Fail-Closed 分类、Local + Cloud Policy 评估与统一审计；`L2` 写入与 `Unknown` 命令必须精确绑定审批并经真实验证。
+11. Agent V3 远端输出、文件、日志与 MCP 数据均作为敌对不可信数据经原生 Tool Calling 角色隔离与字段级语义脱敏处理。
+12. Skill 不授予权限；MCP 工具统一走策略与审批门禁。
+13. Agent 会话正文、输出与 Artifact 采用易失生命周期，关闭/新建/退出即清理；持久层仅保留配置元数据与 content-free 合规审计。
+14. 任何 Rollback 声明必须对应真实快照/反向补丁/隔离恢复实现。

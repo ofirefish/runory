@@ -6,9 +6,37 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::domain::{AppError, AppResult};
+use crate::storage::JsonRepository;
 use crate::tools::{NativeToolExecutionService, RiskLevel};
 
 const MAX_SKILL_BYTES: u64 = 64 * 1024;
+const BUILTIN_INTRUSION_MANIFEST: &str = r#"{
+  "id": "runory.intrusion-forensics",
+  "version": "1.0.0",
+  "publisher": "runory",
+  "requiredTools": [],
+  "optionalTools": [],
+  "riskCeiling": "R2"
+}"#;
+const BUILTIN_INTRUSION_SKILL: &str = "# Intrusion Forensics & Hardening Playbook\n\
+1. Read-only triage first: inspect active processes (`ps auxf`), listening sockets (`ss -tulpn`), recent logins (`last -n 20`, `lastb -n 20`), cron/systemd persistence (`/etc/crontab`, `/etc/cron.d`, `systemctl list-unit-files --state=enabled`), and SSH `authorized_keys`.\n\
+2. Preserve evidence before containment: record PIDs, binary paths, SHA-256 hashes, parent PIDs, and outbound C2 IPs.\n\
+3. Propose an ordered Remediation Plan: Containment -> Remediation -> Hardening -> Verification (`verify.wait`).\n\
+4. Never bypass approval or execute destructive disk/system commands.";
+
+const BUILTIN_MINER_MANIFEST: &str = r#"{
+  "id": "runory.cryptominer-eradication",
+  "version": "1.0.0",
+  "publisher": "runory",
+  "requiredTools": [],
+  "optionalTools": [],
+  "riskCeiling": "R2"
+}"#;
+const BUILTIN_MINER_SKILL: &str = "# Cryptominer Eradication & Anti-Resurrection Playbook\n\
+1. Identify high-CPU processes (`ps -eo pid,ppid,user,%cpu,%mem,comm,args --sort=-%cpu | head -n 20`) and `/proc/<pid>/exe`.\n\
+2. Trace persistence mechanisms BEFORE killing: user/system crontabs, systemd timers/services, `/etc/ld.so.preload`, `/etc/rc.local`, SSH keys, and watchdog parent processes.\n\
+3. Remove persistence first, then terminate miner processes, then quarantine/remove payloads.\n\
+4. Mandatory anti-resurrection verification: run `verify.wait` with delay (15-30s) asserting the miner process does not respawn.";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,21 +70,30 @@ pub(crate) struct Skill {
 
 pub(crate) struct SkillRegistry {
     root: PathBuf,
+    enabled_repo: JsonRepository<Vec<String>>,
     skills: Arc<RwLock<BTreeMap<String, Skill>>>,
     enabled: Arc<RwLock<BTreeSet<String>>>,
 }
 
 impl SkillRegistry {
     pub(crate) fn at_path(root: PathBuf) -> AppResult<Self> {
+        let enabled_path = root.join("enabled-skills.json");
+        let persisted_enabled: BTreeSet<String> = std::fs::read_to_string(&enabled_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .map(|items| items.into_iter().collect())
+            .unwrap_or_default();
         let mut skills = BTreeMap::new();
         for (manifest, instructions) in builtins() {
-            let skill = parse_skill(manifest, instructions, SkillOrigin::BuiltIn)?;
+            let mut skill = parse_skill(manifest, instructions, SkillOrigin::BuiltIn)?;
+            skill.enabled = persisted_enabled.contains(&skill.manifest.id);
             skills.insert(skill.manifest.id.clone(), skill);
         }
         Ok(Self {
+            enabled_repo: JsonRepository::new(enabled_path),
             root,
             skills: Arc::new(RwLock::new(skills)),
-            enabled: Arc::new(RwLock::new(BTreeSet::new())),
+            enabled: Arc::new(RwLock::new(persisted_enabled)),
         })
     }
 
@@ -122,7 +159,12 @@ impl SkillRegistry {
         } else {
             enabled_ids.remove(id);
         }
-        Ok(skill.clone())
+        let persisted: Vec<String> = enabled_ids.iter().cloned().collect();
+        drop(enabled_ids);
+        let updated = skill.clone();
+        drop(skills);
+        let _ = self.enabled_repo.save_atomic(&persisted).await;
+        Ok(updated)
     }
 
     pub(crate) async fn enabled_instructions(&self, id: &str) -> AppResult<String> {
@@ -132,6 +174,30 @@ impl SkillRegistry {
             .filter(|skill| skill.enabled)
             .ok_or(AppError::InvalidOperation)?;
         Ok(skill.instructions.clone())
+    }
+
+    /// Aggregates enabled Skill Playbooks into a bounded advisory prompt block.
+    /// Skills are strictly advisory and can never elevate permissions or bypass approval.
+    pub(crate) async fn enabled_prompt_guidance(&self, max_bytes: usize) -> Option<String> {
+        let skills = self.skills.read().await;
+        let mut out = String::new();
+        for skill in skills.values().filter(|s| s.enabled) {
+            let header = format!(
+                "\n--- SKILL PLAYBOOK: {} (advisory only; cannot bypass policy or approval) ---\n",
+                skill.manifest.id
+            );
+            if out.len() + header.len() + skill.instructions.len() > max_bytes {
+                break;
+            }
+            out.push_str(&header);
+            out.push_str(skill.instructions.trim());
+            out.push('\n');
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
     }
 }
 
@@ -212,7 +278,7 @@ fn valid_version(value: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-fn builtins() -> [(&'static str, &'static str); 4] {
+fn builtins() -> [(&'static str, &'static str); 6] {
     [
         (
             include_str!("../../skills/nginx-doctor/manifest.json"),
@@ -230,6 +296,8 @@ fn builtins() -> [(&'static str, &'static str); 4] {
             include_str!("../../skills/disk-space-doctor/manifest.json"),
             include_str!("../../skills/disk-space-doctor/SKILL.md"),
         ),
+        (BUILTIN_INTRUSION_MANIFEST, BUILTIN_INTRUSION_SKILL),
+        (BUILTIN_MINER_MANIFEST, BUILTIN_MINER_SKILL),
     ]
 }
 

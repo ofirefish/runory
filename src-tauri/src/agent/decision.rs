@@ -280,324 +280,12 @@ fn prepare_command_proposal(
     })
 }
 
-/// Conservative display classification. It is deliberately not an
-/// authorization decision: every command still requires approval. Shell is
-/// too expressive to prove read-only statically, so ambiguous composition is
-/// labelled `Unknown` instead of being presented as safe.
-///
-/// Power verbs (`reboot` / `shutdown` / …) match as executables only, so
-/// diagnostic filters like `last -x reboot shutdown` are not Critical.
+/// Fail-Closed risk and mutability classification delegated to the POSIX Shell
+/// AST analyzer (`agent::shell_ast`). Only commands deterministically proven
+/// pure read-only across all segments qualify as `ReadIntent`.
 fn classify_command(command: &str) -> (CommandRisk, CommandMutability) {
-    let lower = command.to_ascii_lowercase();
-    if contains_any(&lower, &["rm -rf", "mkfs", "wipefs", "dd if=", ":(){"])
-        || command_invokes_critical_power_verb(&lower)
-    {
-        return (CommandRisk::Critical, CommandMutability::Mutating);
-    }
-    if contains_any(
-        &lower,
-        &[
-            "sudo ",
-            " rm ",
-            " mv ",
-            " cp ",
-            " chmod ",
-            " chown ",
-            " mkdir ",
-            " touch ",
-            "sed -i",
-            "systemctl start",
-            "systemctl stop",
-            "systemctl restart",
-            "systemctl reload",
-            "systemctl enable",
-            "systemctl disable",
-            "docker rm",
-            "docker stop",
-            "docker restart",
-            "docker prune",
-            "apt install",
-            "apt-get install",
-            "dnf install",
-            "yum install",
-            "pacman -s",
-            " tee ",
-        ],
-    ) || starts_with_any(
-        lower.trim_start(),
-        &["rm ", "mv ", "cp ", "chmod ", "chown ", "mkdir ", "touch "],
-    ) {
-        return (CommandRisk::High, CommandMutability::Mutating);
-    }
-
-    let without_fd_redirection = lower
-        .replace("2>&1", "")
-        .replace("1>&2", "")
-        .replace("2>/dev/null", "")
-        .replace(">/dev/null", "");
-    if contains_any(
-        &without_fd_redirection,
-        &[
-            "&&", "||", ";", "$(", "`", " -exec ", " xargs ", "sh -c", "bash -c",
-        ],
-    ) {
-        // Read-only diagnostic chains (`uptime; date; last … | head`) are common
-        // timeline probes. Keep them Low when every segment is a known reader.
-        if is_read_safe_composition(&lower) {
-            return (CommandRisk::Low, CommandMutability::ReadIntent);
-        }
-        return (CommandRisk::High, CommandMutability::Unknown);
-    }
-    if without_fd_redirection.contains('>') {
-        return (CommandRisk::Medium, CommandMutability::Mutating);
-    }
-    if contains_any(&lower, &["curl ", "wget "]) {
-        return (CommandRisk::Medium, CommandMutability::Unknown);
-    }
-    (CommandRisk::Low, CommandMutability::ReadIntent)
-}
-
-fn contains_any(value: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| value.contains(needle))
-}
-
-fn starts_with_any(value: &str, prefixes: &[&str]) -> bool {
-    prefixes.iter().any(|prefix| value.starts_with(prefix))
-}
-
-const CRITICAL_POWER_VERBS: &[&str] = &["shutdown", "poweroff", "reboot", "halt"];
-
-/// True when a critical power verb appears as a primary executable (argv0),
-/// including after `sudo` / path prefixes — not merely as a `last` filter arg
-/// or a `which`/`command -v` name lookup.
-fn command_invokes_critical_power_verb(command: &str) -> bool {
-    shell_segments(command)
-        .into_iter()
-        .filter_map(executable_being_invoked)
-        .any(|exe| CRITICAL_POWER_VERBS.contains(&exe.as_str()))
-}
-
-fn executable_being_invoked(segment: &str) -> Option<String> {
-    let tokens: Vec<&str> = segment.split_whitespace().collect();
-    if tokens.is_empty() {
-        return None;
-    }
-    let mut idx = 0;
-    while idx < tokens.len()
-        && tokens[idx].contains('=')
-        && !tokens[idx].starts_with('-')
-        && !tokens[idx].starts_with('\'')
-        && !tokens[idx].starts_with('"')
-    {
-        idx += 1;
-    }
-    if idx >= tokens.len() {
-        return None;
-    }
-
-    let mut exe = strip_executable_path(tokens[idx]);
-    if matches!(exe.as_str(), "which" | "type" | "whereis") {
-        // Name lookup — the looked-up token is not executed.
-        return Some(exe);
-    }
-    if exe == "command" {
-        let mut look = idx + 1;
-        while look < tokens.len() && tokens[look].starts_with('-') {
-            if matches!(tokens[look], "-v" | "-V") {
-                return Some(exe);
-            }
-            look += 1;
-        }
-    }
-    if matches!(
-        exe.as_str(),
-        "sudo" | "doas" | "command" | "time" | "nice" | "nohup" | "env"
-    ) {
-        idx += 1;
-        while idx < tokens.len() && tokens[idx].starts_with('-') {
-            let flag = tokens[idx];
-            idx += 1;
-            if matches!(flag, "-u" | "-g" | "-p" | "-C" | "--user" | "--group")
-                && idx < tokens.len()
-            {
-                idx += 1;
-            }
-        }
-        while idx < tokens.len() && tokens[idx].contains('=') && !tokens[idx].starts_with('-') {
-            idx += 1;
-        }
-        if idx >= tokens.len() {
-            return Some(exe);
-        }
-        exe = strip_executable_path(tokens[idx]);
-    }
-    Some(exe)
-}
-
-/// Known read-oriented timeline / inspection tools. Intentionally excludes
-/// package managers, docker, systemctl mutations, and shell interpreters.
-const READ_SAFE_EXECUTABLES: &[&str] = &[
-    "uptime",
-    "date",
-    "who",
-    "w",
-    "whoami",
-    "id",
-    "uname",
-    "last",
-    "lastb",
-    "echo",
-    "printf",
-    "true",
-    "false",
-    "cat",
-    "head",
-    "tail",
-    "grep",
-    "egrep",
-    "fgrep",
-    "rg",
-    "awk",
-    "sed",
-    "cut",
-    "sort",
-    "uniq",
-    "wc",
-    "tr",
-    "df",
-    "du",
-    "free",
-    "ps",
-    "vmstat",
-    "iostat",
-    "mpstat",
-    "pidstat",
-    "journalctl",
-    "dmesg",
-    "ls",
-    "pwd",
-    "hostname",
-    "timedatectl",
-    "lsblk",
-    "findmnt",
-    "ss",
-    "ip",
-    "basename",
-    "dirname",
-    "command",
-    "type",
-    "which",
-    "stat",
-    "file",
-    "realpath",
-    "readlink",
-    "getent",
-    "env",
-    "printenv",
-    "lscpu",
-    "nproc",
-    "arch",
-];
-
-fn is_read_safe_composition(command: &str) -> bool {
-    if contains_any(
-        command,
-        &["$(", "`", " -exec ", " xargs ", "sh -c", "bash -c"],
-    ) {
-        return false;
-    }
-    let segments = shell_segments(command);
-    if segments.is_empty() {
-        return false;
-    }
-    segments.into_iter().all(|segment| {
-        let Some(exe) = primary_executable(segment) else {
-            return false;
-        };
-        READ_SAFE_EXECUTABLES.contains(&exe.as_str())
-    })
-}
-
-fn shell_segments(command: &str) -> Vec<&str> {
-    let mut segments = Vec::new();
-    let mut start = 0;
-    let bytes = command.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let is_and = bytes[i] == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&';
-        let is_or = bytes[i] == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|';
-        let is_pipe = bytes[i] == b'|' && !is_or;
-        let is_seq = bytes[i] == b';';
-        if is_seq || is_and || is_or || is_pipe {
-            let part = command[start..i].trim();
-            if !part.is_empty() {
-                segments.push(part);
-            }
-            i += if is_and || is_or { 2 } else { 1 };
-            start = i;
-            continue;
-        }
-        i += 1;
-    }
-    let part = command[start..].trim();
-    if !part.is_empty() {
-        segments.push(part);
-    }
-    segments
-}
-
-fn primary_executable(segment: &str) -> Option<String> {
-    let tokens: Vec<&str> = segment.split_whitespace().collect();
-    if tokens.is_empty() {
-        return None;
-    }
-    let mut idx = 0;
-    while idx < tokens.len()
-        && tokens[idx].contains('=')
-        && !tokens[idx].starts_with('-')
-        && !tokens[idx].starts_with('\'')
-        && !tokens[idx].starts_with('"')
-    {
-        idx += 1;
-    }
-    if idx >= tokens.len() {
-        return None;
-    }
-
-    let mut exe = strip_executable_path(tokens[idx]);
-    if matches!(
-        exe.as_str(),
-        "sudo" | "doas" | "command" | "time" | "nice" | "nohup" | "env"
-    ) {
-        idx += 1;
-        while idx < tokens.len() && tokens[idx].starts_with('-') {
-            let flag = tokens[idx];
-            idx += 1;
-            if matches!(flag, "-u" | "-g" | "-p" | "-C" | "--user" | "--group")
-                && idx < tokens.len()
-            {
-                idx += 1;
-            }
-        }
-        // `env VAR=val cmd` — skip further assignments after env wrapper.
-        while idx < tokens.len() && tokens[idx].contains('=') && !tokens[idx].starts_with('-') {
-            idx += 1;
-        }
-        if idx >= tokens.len() {
-            return Some(exe);
-        }
-        exe = strip_executable_path(tokens[idx]);
-    }
-    Some(exe)
-}
-
-fn strip_executable_path(token: &str) -> String {
-    token
-        .rsplit('/')
-        .next()
-        .unwrap_or(token)
-        .trim_matches(|c| c == '\'' || c == '"')
-        .to_ascii_lowercase()
+    let classification = super::shell_ast::classify_shell_command(command);
+    (classification.tier.to_command_risk(), classification.mutability)
 }
 
 fn prepare_change_proposal(
@@ -809,8 +497,8 @@ mod tests {
         assert_eq!(command.mutability, CommandMutability::Mutating);
 
         let validated = validate_decision(AgentDecision::CommandProposal(CommandProposalRequest {
-            command: "rm -rf /var/lib/example".into(),
-            reason_summary: "Remove data".into(),
+            command: "rm -rf /var".into(),
+            reason_summary: "Remove core system directory".into(),
             observation_analysis: None,
         }))
         .expect("critical command is classified before policy blocks it");
@@ -818,6 +506,18 @@ mod tests {
             panic!("expected command proposal");
         };
         assert_eq!(command.risk, CommandRisk::Critical);
+        assert_eq!(command.mutability, CommandMutability::Mutating);
+
+        let validated = validate_decision(AgentDecision::CommandProposal(CommandProposalRequest {
+            command: "rm -rf /tmp/.xmrig".into(),
+            reason_summary: "Remove targeted malware file".into(),
+            observation_analysis: None,
+        }))
+        .expect("targeted cleanup remains reviewable as high-risk L2");
+        let ValidatedDecision::CommandProposal(command) = validated else {
+            panic!("expected command proposal");
+        };
+        assert_eq!(command.risk, CommandRisk::High);
         assert_eq!(command.mutability, CommandMutability::Mutating);
     }
 

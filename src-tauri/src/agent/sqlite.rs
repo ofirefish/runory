@@ -216,6 +216,55 @@ impl SqliteAgentDatabase {
         })
     }
 
+    /// Purges all ephemeral single-target conversation rows, events,
+    /// observations, checkpoints, and pending approvals on startup or explicit
+    /// clear (`AGENT_ARCHITECTURE.md` §8.1).
+    pub fn purge_ephemeral_sessions(&self) -> Result<(), AgentStoreError> {
+        self.with_tx(|tx| {
+            for stmt in [
+                "DELETE FROM pending_tool_calls",
+                "DELETE FROM approval_requests",
+                "DELETE FROM agent_checkpoints",
+                "DELETE FROM observations",
+                "DELETE FROM tool_results",
+                "DELETE FROM tool_calls",
+                "DELETE FROM agent_messages",
+                "DELETE FROM agent_events",
+                "DELETE FROM agent_runs",
+            ] {
+                tx.execute(stmt, [])
+                    .map_err(|_| AgentStoreError::PersistenceFailed)?;
+            }
+            Ok(())
+        })?;
+        self.with_conn(|conn| {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            Ok(())
+        })
+    }
+
+    /// Purges all ephemeral rows for one specific run immediately on close/clear.
+    pub fn purge_run(&self, run_id: Uuid) -> Result<(), AgentStoreError> {
+        let id = run_id.to_string();
+        self.with_tx(|tx| {
+            for stmt in [
+                "DELETE FROM pending_tool_calls WHERE run_id = ?1",
+                "DELETE FROM approval_requests WHERE run_id = ?1",
+                "DELETE FROM agent_checkpoints WHERE run_id = ?1",
+                "DELETE FROM observations WHERE run_id = ?1",
+                "DELETE FROM tool_results WHERE tool_call_id IN (SELECT id FROM tool_calls WHERE run_id = ?1)",
+                "DELETE FROM tool_calls WHERE run_id = ?1",
+                "DELETE FROM agent_messages WHERE run_id = ?1",
+                "DELETE FROM agent_events WHERE run_id = ?1",
+                "DELETE FROM agent_runs WHERE id = ?1",
+            ] {
+                tx.execute(stmt, params![id])
+                    .map_err(|_| AgentStoreError::PersistenceFailed)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Startup recovery: keep interrupt states; move active mid-loop states
     /// to `Paused`. Never executes pending tools or auto-resumes.
     pub fn recover_on_startup(&self) -> Result<Vec<RecoveredRun>, AgentStoreError> {
@@ -604,7 +653,7 @@ fn append_event(
     }
     let event_json =
         serde_json::to_string(&envelope.event).map_err(|_| AgentStoreError::PersistenceFailed)?;
-    let (event_json, _) = redact_secrets(&event_json);
+    let (event_json, _) = super::redaction::redact_json_str(&event_json);
     tx.execute(
         "INSERT INTO agent_events (run_id, seq, timestamp_ms, event_json)
          VALUES (?1, ?2, ?3, ?4)",
@@ -893,7 +942,9 @@ fn upsert_checkpoint(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|_| AgentStoreError::PersistenceFailed)?;
-    let pending = pending.as_deref().map(|value| redact_secrets(value).0);
+    let pending = pending
+        .as_deref()
+        .map(|value| super::redaction::redact_json_str(value).0);
     let budget = serde_json::to_string(&checkpoint.budget)
         .map_err(|_| AgentStoreError::PersistenceFailed)?;
     let targets = serde_json::to_string(&checkpoint.target_ids)
@@ -983,7 +1034,7 @@ fn load_checkpoint(
 
 fn put_pending_call(tx: &Transaction<'_>, call: &PreparedToolCall) -> Result<(), AgentStoreError> {
     let json = serde_json::to_string(call).map_err(|_| AgentStoreError::PersistenceFailed)?;
-    let (json, _) = redact_secrets(&json);
+    let (json, _) = super::redaction::redact_json_str(&json);
     // Guardrail: refuse to persist obvious secret field names.
     for forbidden in ["password", "passphrase", "private_key", "vault_master"] {
         if json.to_ascii_lowercase().contains(forbidden) {

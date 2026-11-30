@@ -455,6 +455,7 @@ impl TryFrom<StoredProfile> for ServerProfile {
                 .as_deref()
                 .map(decode_json)
                 .transpose()?,
+            environment: None,
         })
     }
 }
@@ -553,6 +554,7 @@ mod tests {
             updated_at: "4".into(),
             last_connected_at: Some("5".into()),
             os_distribution: Some(OsDistribution::Ubuntu),
+            environment: None,
         };
         let known_host = KnownHost {
             route_scope: "direct".into(),

@@ -1,3 +1,5 @@
+> **SUPERSEDED / HISTORICAL ARCHIVE**: 本文（早期 Phase 10A–10K Agentic 规范与历史补丁）已被下一代统一架构规范 **[`AGENT_ARCHITECTURE.md`](./AGENT_ARCHITECTURE.md)（Agent V3）** 正式取代。本文仅保留作历史演进参考，不再作为当前开发、安全或产品约束。
+
 # Runory Agentic Architecture & Product Specification
 
 > Status: Phase 10A–10K Agentic Foundation / Operations Packs / Incident Lifecycle / Production Qualification / Context & Budget Optimization Implemented; Managed AI、Marketplace 与 Trusted Automation Remain Future

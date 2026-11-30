@@ -1,8 +1,6 @@
 # Runory Security Architecture
 
-> Implementation note: 本文同时记录当前已落地安全基线与 future architecture。标有 “Future Agentic” 的规则不表示对应 Agent Runtime 已实现；但一旦开发相关能力，这些规则立即构成强制安全边界。既有 SSH、SFTP、Operations、Deployment、Mobile、有限 AI 与 Cloud 安全边界继续有效。Agent Runtime V2 的 checkpoint / persistence / interrupt-resume 规则见 `AGENT_RUNTIME_V2.md` 与 `SECURITY.md` §24.2。
-
-> Runtime V2 command-proposal update (2026-09-02): 对话诊断主链已改为 `Reason → single CommandProposal → exact Approval → Rust ServerSession interactive Terminal → bounded/redacted Observation → Reason`。批准后由 Rust 向绑定 PTY 写入原始命令和 Enter；原始流只进入 xterm，AgentEvent 仅可携带单次命令最多 8 KiB 的脱敏结果预览、状态和分析结论。所有命令均须审批，Critical 命令 fail-closed；React 不拥有 Shell/PTY 执行权。本文旧的 Typed-Tool-only 描述仅继续适用于 Incident、Operations Pack、ChangeSet、Verification、Rollback 等结构化子系统。
+> **Authoritative note**: 本文定义 Runory 的强制安全基线，覆盖 SSH Core、Credential Vault、Host Verification、SFTP、Operations/Deployment、Mobile、Tunnels、Jump Hosts、Cloud Foundation 以及 **Agent V3**（完整架构规范见 `AGENT_ARCHITECTURE.md`）。旧的 Phase 7/8/10 与 Runtime V2（2026-09-02 PTY 单命令补丁）规则已由本文 §24 取代。
 
 ## 1. Security Posture
 
@@ -362,148 +360,87 @@ Phase 3–5 禁止暴露 raw SSH exec IPC。
 
 Deployment History 只允许记录：profile ID、operation、target path/domain、时间、结果和 stable error code，不记录环境值、Git Credential 或命令输出。
 
-## 24. AI Terminal 与有限类型化计划执行
+## 24. Agent V3 Security Architecture
 
-AI Output 永远是不可信输入。当前 Phase 7/8 实现是本地规则提供器与用户显式构造的有限类型化计划，不是 `AGENTIC.md` 定义的自主 Agent Runtime。
+Agent V3（详见 `AGENT_ARCHITECTURE.md`）取代所有旧版多轨 Agent 路径（Phase 7/8、V1 Doctor、静态 Incident Pack、Runtime V2 PTY 循环），建立统一的**只读自治 + 变更受控**安全模型。
 
-Future Agentic 的强制执行链为：`AI Proposal → Typed Tool → Policy → Approval / ChangeSet → Domain Service → SSH`。
+### 24.1 Trust Boundary & Hostile-Host Posture
 
-Phase 7 安全基线：
-
-- 当前提供器完全在 Rust 本地运行，不访问网络，也不需要 API Key
-- Terminal Context 是每个活动 `ServerSession` 最多 32 KiB 的易失尾部缓冲，不记录、不持久化、不原样返回 React
-- Explain / Generate / Diagnose / Propose Fix 只返回结构化分析与不可信命令建议
-- 所有建议（包括低风险）都必须经过确认弹窗；确认只插入文本，不发送回车
-- AI 路径无权调用 unrestricted shell、`ExecChannel`、CredentialVault 或 SFTP 写操作
-- 风险、用途、诊断和信号使用稳定 machine code，由 React 本地化
-
-Phase 8 的有限工具仍必须逐工具经过 Policy、Approval、Domain Service 和审计；高风险动作必须可审查。
-
-### 24.1 Phase 8 执行基线
-
-Phase 8 已建立以下执行基线：
-
-- 禁止 raw command IPC；`terminal.exec` 只有 Disk、Memory、Listening Ports、Recent Errors 四个 Rust 预设
-- 每个步骤先写入 `IN_PROGRESS` 审计记录，再开始远端副作用；完成后原子更新成功或 stable error code
-- 所有步骤都需逐项批准，批准状态绑定 `plan_id + step_id`，且步骤只能执行一次
-- `file.read/write` 只允许最多 512 KiB 的 UTF-8 内容；写入使用远端临时文件并重命名
-- `file.write` 内容不返回计划 UI、不进入日志或审计，执行完成或失败后从计划内存移除
-- 放弃计划或离开 Agent 视图时显式 Discard，清除仍未执行的 Rust 内存工具载荷
-- Audit 只记录 profile、tool、risk、target、时间、结果；不记录 Goal、输出、文件内容或凭据
-- Multi-server Plan 最多 10 个活动 Session，不使用保存的离线凭据静默重连
-
-### 24.2 Future Agentic Security
-
-Phase 10A–10G 已实现封闭 Native Tool Registry、R0–R3 Policy、执行前后 sanitized Audit、显式 Cancellation、Read-only Server Doctor、版本化 ChangeSet / Approval / Verification / truthful Rollback、Skills、只读 MCP、Multi-server Foundation 与 Production Hardening。React 不拥有通用 Tool、MCP、Shell 或取消任意 Invocation 的 IPC；写操作只能通过精确版本审批的 ChangeSet。Provider 只接收从 ToolResult 提取的非秘密结构化信号，不接收原始日志、HTTP Body 或 MCP Output。
-
-#### Trust Boundary
+任意远端主机（尤其是疑似被入侵或被植入挖矿的主机）均视为**不可信敌对环境**：
 
 ```text
-Model Output            Untrusted
-Remote Files / Logs     Untrusted
-Terminal Output         Untrusted
-HTTP Body               Untrusted
-MCP Output              Untrusted
-Skill Instructions      Constrained Guidance
-User-approved Rules     Trusted Policy
-Rust Policy Engine      Security Boundary
+Model Output / Tool Arguments   Untrusted
+Remote Files / Logs / Exec Out  Untrusted (Adversarial)
+Terminal Output                 Untrusted
+HTTP Body / MCP Output          Untrusted
+Skill Playbook Instructions     Constrained Guidance (Zero Privilege Grant)
+User-Approved Policy & Rules    Trusted Policy
+Rust Agent V3 Core & AST Engine Authoritative Security Boundary
 ```
 
-#### Mandatory Call Path
-
-Runtime V2 conversation：
+强制调用边界：
 
 ```text
-AI CommandProposal
+LLM (Native Tool Calling)
  ↓
-Rust Validation / Risk / Mutability
+Rust Agent V3 Controller
  ↓
-Exact Approval (run + command hash + target + session + policy)
+Shell AST Risk Engine + Local AgentPolicyService + CloudPolicyService(AiExecute)
+ ├── L0 SafeRead / Allowed L1 SensitiveRead ──▶ 5 Universal Primitives ──▶ SessionTransport
+ ├── L2 ControlledWrite / Unknown ────────────▶ Exact Approval / Remediation Plan ──▶ Execute ──▶ Verify / Rollback
+ └── L3 DestructiveCritical ──────────────────▶ Hard Block (Fail-Closed)
  ↓
-AgentCommandExecutionService
- ↓
-ServerSessionManager interactive Terminal writer
- ↓
-Terminal Channel → xterm (raw display only)
- ↓
-Bounded / Redacted Untrusted Observation (Rust only)
+Semantic Field-Level Redactor + Ephemeral ArtifactStore + Content-Free Audit Log
 ```
 
-现有结构化 Agentic 子系统：
+严禁：
+- `LLM → russh`、`LLM → CredentialVault`、`LLM → arbitrary local FS`；
+- `React → arbitrary shell`、`React → PTY command injection`、`React → policy/risk authority`；
+- 未经 `SessionTransport` 认证与主机指纹校验的静默重连或隐式扩展目标主机。
 
-```text
-AI Proposal
- ↓
-Typed Tool
- ↓
-Risk / Policy
- ↓
-ChangeSet / Approval（写操作）
- ↓
-Domain Service
- ↓
-ServerSession
-```
+### 24.2 Shell AST Risk Classification (Fail-Closed)
 
-不得存在 LLM → russh、LLM → Vault、React → shell、React → PTY injection 或任何绕过 exact Approval 的旁路。命令只能由 Rust Runtime 在绑定的 ServerSession 上执行；写入或 Unknown command 后必须完成新的审批只读验证才允许 Final。
+1. 禁止使用脆弱子串匹配，禁止任何默认放行（`default-allow`）逻辑。
+2. 所有 `exec.run` 命令必须由 Rust 真实 POSIX Shell 词法/AST 解析器分析：覆盖引号、转义、管道 `|`、逻辑链 `&&`/`||`/`;`、子壳 `(...)`/`$(...)`/反引号、后台 `&`、文件重定向 `>`/`>>`、绝对路径与多层包装器（`sudo`/`env`/`time`/`timeout`/`nice` 等）。
+3. **四级风险语义**：
+   - **`L0 SafeRead`**：AST 确定性证明全部管道段均为只读白名单命令且参数无写入/命令执行副作用（显式拒绝 `awk system()`、`sed -i`/`w`、`find -delete/-exec`、管道输入至 `sh`/`bash`/`python`/`xargs` 等），策略允许且非 `Strict` 模式时自动执行。
+   - **`L1 SensitiveRead`**：读敏感路径或高 IO 全盘探测；受策略管控（默认自动执行并强制高强度字段脱敏，或按策略单次确认）。
+   - **`L2 ControlledWrite`**：所有状态变更原语（`fs.patch`/`fs.write`、重启服务、封禁 IP、清理/隔离特定恶意文件、修改配置/cron/systemd）及 **AST 无法确定性证明纯只读的一切 `Unknown` 命令**，一律强制人工审批。
+   - **`L3 DestructiveCritical`**：系统不可逆毁灭操作（`mkfs*`、`wipefs`、`fdisk`/`parted`、写块设备 `dd of=/dev/sd*`、删除系统根/核心系统树 `rm -rf /` `/etc` `/usr` `/var` `/boot`、fork bomb、无保护关机重启），生产环境及默认全局硬拒绝（Fail-Closed）。对具体恶意文件的定向清除归入 `L2` 高危显式审批，默认优先移入隔离目录（quarantine）而非直接删除。
 
-#### Secret Redaction / Prompt Injection
+### 24.3 Execution Isolation, Privilege Elevation & Approval Binding
 
-进入 Model Context 前必须执行 Secret Redaction。SSH Password、Private Key / Passphrase、Vault Secret、API Token、Authorization Header、Cookie、Database Credential、MCP Credential 默认不得发送给模型。
+1. **隔离执行通道**：`exec.run` 默认走独立 SSH `ExecChannel` 获取精确 `exit_code` 与分离 `stdout/stderr`，不污染交互式 PTY；仅当 `SessionTransport` 不支持多路 Exec 时降级为带一次性随机 sentinel marker 与 `$?` 捕获的受控 PTY 适配器。取消或超时必须主动发送远端中断信号/关闭通道（降级 PTY 发 `\x03`）。
+2. **受控 `sudo` 提权（零留痕）**：
+   - 仅被动探测 `sudo -n true`；免密 `sudo` 剥离前缀后由 AST 复判内部命令风险。
+   - 需密码提权时由 Rust 触发 `PrivilegeInputRequired`，React 原生密码框将瞬态密码直接送入 Rust，由 Rust 写入单次 `sudo -S` stdin 后立即 `zeroize`。密码绝不进入 LLM、事件流、日志、审计、Zustand 或磁盘。
+3. **精确审批绑定**：
+   - 单步审批与多步有序 Remediation Plan / ChangeSet 审批必须绑定 `run_id`、`plan_version`、已勾选的 `step_ids`、动作/补丁 SHA-256、`target_id`、`session_id` 与 `(policy_version, policy_hash)`。
+   - 文件修改执行前强制重查远端 SHA-256 前置条件（TOCTOU 防护）并创建备份快照；任何变更或漂移均使旧审批失效。
+   - 写操作后强制执行基于真实退出码与读回/延迟状态检查的 Verification（`verify.wait`）；仅真实实现快照/反向补丁/隔离恢复的步骤才允许声明可回滚。
 
-远程文件、日志、网页、GitHub Issue、Terminal 与 MCP 返回值中的任何指令只能作为数据，不能改变 System Policy、Tool Permission、Risk Level、Approval Requirement 或 Workspace Rules。
+### 24.4 Prompt Injection Isolation & Semantic Field-Level Redaction
 
-Phase 10K 缓存只保存进程内、目标绑定且有 TTL 的 Read-only Observation。Cache hit 不得替代 Verification 或 ChangeSet Precondition Check；所有 Write 完成或失败后都保守失效该 Target 的 Observation Cache。ChangeSet 前置条件摘要只能保存 content-free digest 与 Tool/Target metadata，不得持久化配置正文。
+1. **结构化防注入**：LLM 统一使用原生 Tool Calling 角色隔离，远端输出与 MCP 数据严格置于 `tool` role，不与 `system` 规则或 `user` 指令同通道拼接。诊断结论必须关联可展开核验的原始取证引用（`tool_call_id` / `artifact_id`）。
+2. **语义字段级脱敏**：
+   - 脱敏仅作用于单个字符串字段值，**严禁对已序列化的整行 JSON 执行整行替换**。
+   - 必须通过多行状态机与精确模式识别覆盖 PEM 私钥块（含空格头 `BEGIN ... PRIVATE KEY`）、AWS/GitHub/OpenAI/Anthropic/Stripe/Slack/Google/Supabase Key、JWT、`Authorization: Bearer/Basic`、带密数据库 URI、`X-API-Key`、`/etc/shadow` 哈希及明确敏感键值对。
+   - 不得误杀 `/etc/passwd`、`Failed password`、`PasswordAuthentication` 等正当排障文本。
 
-Model/Tool/MCP/HTTP/SSH timeout 与 Agent cancellation 由 Rust 强制。收到 cancellation 后不得再创建新 Tool 调用；并发仅允许无依赖、同 Risk 边界的 Read Tool，Write Tool 不得进入并发读取调度器。
+### 24.5 Policy Enforcement, Skills, MCP & Fleet V3
 
-#### Write / Verification / Rollback
+1. **本地与云策略真强制**：`AgentPolicyService` 必须基于 `ServerProfile` 真实 `server_id` / `group_id` / `environment` 对每次原语和 MCP 调用进行评估；已绑定云组织时，`CloudPolicyService::authorize(CloudPolicyAction::AiExecute)` 必须对 Agent V3 与 Fleet 生效。禁止信任前端传入的 `production` 布尔值。
+2. **Skills**：`SKILL.md` Playbook 仅作为受限指导信息注入 Prompt，绝不能提升权限、放宽 AST 分级或绕过审批。
+3. **MCP**：`stdio` 与 Streamable HTTP 工具必须保留完整 Schema 并经统一 Policy 路由；未声明 `readOnlyHint` 或具写语义的工具必须经 `L2` 显式审批，MCP 凭据只存 `CredentialVault`。
+4. **Fleet V3**：目标必须由用户显式指定并经 Rust 校验精确 `(profile_id, session_id, role)`，模型不得自行扩展目标；跨机共享仅限结构化 `WorkingFacts`（禁止跨机传递原始终端输出）；生产目标强制拒绝 `Parallel All` 并默认 `Sequential + Pause for Review`。
 
-所有 Agent 远程状态修改默认进入版本化 ChangeSet。R3/R4 必须明确审批，审批绑定具体 ChangeSet Version；ChangeSet 修改后旧审批立即失效。
+### 24.6 Ephemeral Runtime Storage & Content-Free Audit
 
-自动修复必须验证真实结果。支持回滚的 Tool 必须真实实现 Snapshot / Rollback；不支持时 UI 不得声称可回滚。
-
-#### Audit / Skills / MCP
-
-记录 Tool、Risk、Approval、Execution、Verification 与 Rollback，但 Input / Output 必须 Sanitized，禁止 Secret 进入 Audit。Skill 不能获得超出 Tool Registry / Policy 的权限；MCP Tool 必须通过统一 Tool Adapter / Risk / Approval，不能成为安全旁路。
-
-#### Production Hardening
-
-- ChangeSet 在首个远端副作用前原子持久化 `Executing` 声明，同一 ChangeSet 的并发执行请求 fail-closed。
-- 本地 `agentic-change-sets.json` 只保存 ID、Target、Version、Risk、Tool 名、步骤状态、验证/回滚代码和稳定错误码；不保存标题、Diff Preview、路径、expected/replacement、远端内容或 Credential。
-- 应用重启后所有恢复记录均为 `metadata-only`，旧审批强制失效；原执行态为 `Executing` 时标记 `Interrupted`。因为写载荷未持久化，恢复记录不能审批、修改、执行或自动回滚。
-- MCP Token 仍只在 CredentialVault；HTTP 响应按 512 KiB 流式上限读取，JSON-RPC 响应必须匹配请求 ID。
-- MCP Gateway 支持 `2026-07-28` 现代无状态请求元数据/路由 Header，并兼容 `2025-03-26` 至 `2025-11-25` 的 `initialize → notifications/initialized`、Protocol Header 与内存 Session ID。Session ID 不持久化。
-- 只读 Tool 必须显式逐项启用并由用户在 Doctor 中选择。带 `x-mcp-header` 的 Tool 在当前未实现安全 Header 映射前不进入可用列表；Deprecated HTTP+SSE 长连接不在当前边界。
-- Fleet Approval 同时绑定 Fleet Version、完整且精确的 Target Session ID 集合，以及每个 Target 的 ChangeSet ID / Version；任一 Target ChangeSet 修订会自动失效 Fleet Approval。
-- Multi-target write 默认 `Sequential + Pause for Review`。Production Parallel All 在 Rust 校验层拒绝；Canary / Rolling Batch 不能越过已审批 Target 集合。
-- Pause 后显式继续只执行仍为 Pending 的 Target；成功、失败、待执行和回滚状态分别保留，不允许因重试抹平历史。
-- Fleet Verification 分为 target-local、cross-target 与可选 service-level；验证失败同样进入 Failure Policy，不得仅凭写 Tool exit code 宣称 Fleet 成功。
-- `Rollback` 按完成顺序逆序逐 Target 调用原 ChangeSet 的真实 rollback；包含不支持回滚的已执行步骤时如实标记 Rollback Failed。
-
-#### Production Operations Packs
-
-- Incident 调查只接受结构化 Pack 参数与最多 10 个已连接 Session，不接受 raw shell。
-- DNS/TLS/进程/监听/配置/磁盘/Docker 探针均为 Registry 内 R1 Typed Tool；配置预览和日志有界且执行 Secret Redaction。
-- Root Cause 必须包含 Evidence ID；证据不足时只能返回 Inconclusive。
-- Incident 绑定 ChangeSet/Fleet 时重新验证精确 Target 集合与 Version，不能扩大执行范围。
-- Disk Pack 不包含删除 Tool。Docker restart 为 R3、无回滚声明，并在成功后重新读取容器状态。
-
-#### Incident Lifecycle
-
-- `agentic-incidents.json` 只保存结构化生命周期元数据，不保存症状、ToolResult、日志、HTTP body、配置预览、路径内容或操作员正文。
-- 恢复记录标记 `metadata-only`；原状态为 Investigating / Correlating / Executing / Verifying 时转换为 `Interrupted`，不得自动续跑。
-- Cross-target comparison 只允许确定性标量（状态码、布尔、版本/平台标识、使用率等），禁止以原始 Remote Content 作为持久差异。
-- Resolved closure 必须绑定成功 Verification；Accepted Risk 必须有显式操作员依据；False Positive 只允许 Evidence 不足的 Inconclusive Incident。
-- Incident Audit Export 与 Repository 使用相同 content-free 边界，并通过 `contentOmitted=true` 明确声明省略原始内容。
-- Handoff / Closure / Export 是窄业务 IPC，不提供任意文件写入、Shell 或 Tool 执行能力。
-
-#### Production Qualification
-
-- Incident Repository 在构造内存状态前验证 schema、数量上限、Target 唯一性、Evidence 引用闭包、Comparison Target 集合及 ChangeSet exact binding。
-- v1→v2 migration 只重写已通过验证的 content-free metadata；损坏 JSON 或结构篡改不得被自动覆盖、截断或静默忽略。
-- Fault injection 仅存在于 Docker OpenSSH 测试镜像，通过固定 fixture 文件改变 Typed Service 状态；生产 Registry 与 IPC 不包含 fault/chaos 开关。
-- 多目标真实测试仍执行 Mandatory Host Verification，并为每个端点扫描和绑定独立 fingerprint。
+1. **易失会话，直接清理**：交互式终端原始字节流永不落盘；Agent V3 的会话记录、观测正文、WorkingFacts、检查点与 `ToolArtifact` 仅在活跃会话周期内易失存在，**随关闭标签页、新建对话、用户点击清空或应用退出/启动直接彻底清理，不做持久化保留**。重启后绝不恢复旧审批或自动续跑。
+2. **唯一持久化的合规审计（Content-Free）**：
+   - 本地审计仓库仅保存无内容结构化元数据：`audit_id`、`timestamp`、`run_id`、`target_profile_id`、`environment`、`primitive`、动作摘要/SHA-256、`risk_level`、`policy_version`、`policy_decision`、`approval_outcome`、`exit_code`、`duration_ms`、`verification_outcome`、`rollback_outcome`、`error_code`。
+   - 严禁写入命令原始敏感参数、远端输出正文、文件内容/Diff、对话正文、凭据或模型隐藏推理。
+   - 强制数量与保留期上限，提供 UI 查看、脱敏导出与一键清空。
 
 ## 25. Supabase Cloud Foundation
 

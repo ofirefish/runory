@@ -1432,6 +1432,7 @@ fn merge_profiles(
                     updated_at: item.updated_at.clone(),
                     last_connected_at: None,
                     os_distribution: None,
+                    environment: None,
                 });
                 state.remove_tombstone(CloudObjectKind::Profile, item.id);
                 applied += 1;
@@ -1467,6 +1468,7 @@ fn merge_profiles(
                     updated_at: item.updated_at.clone(),
                     last_connected_at,
                     os_distribution,
+                    environment: current.environment.clone(),
                 };
                 applied += 1;
             }
@@ -1845,6 +1847,7 @@ mod tests {
             updated_at: "2".into(),
             last_connected_at: Some("3".into()),
             os_distribution: Some(crate::domain::OsDistribution::Ubuntu),
+            environment: None,
         };
         let serialized = serde_json::to_string(&CloudProfile::from(profile)).expect("serialize");
         assert!(!serialized.contains("secret"));
@@ -1873,6 +1876,7 @@ mod tests {
             updated_at: "2".into(),
             last_connected_at: Some("2".into()),
             os_distribution: Some(crate::domain::OsDistribution::Debian),
+            environment: None,
         };
         let mut remote = CloudProfile::from(local.clone());
         remote.name = "New name".into();
@@ -1975,6 +1979,7 @@ mod tests {
             updated_at: "2".into(),
             last_connected_at: None,
             os_distribution: None,
+            environment: None,
         }];
         let tombstone = CloudTombstone {
             kind: CloudObjectKind::Group,

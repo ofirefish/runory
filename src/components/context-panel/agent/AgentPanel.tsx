@@ -5,6 +5,7 @@ import {
   approveAgentV2FleetPlan,
   approveAgentV2FleetChangeSet,
   approveAgentV2Run,
+  approveAgentV3RemediationPlan,
   bindResumableAgentV2Run,
   cancelAgentV2FleetPlan,
   cancelAgentV2Run,
@@ -14,12 +15,16 @@ import {
   getAgentV2FleetEvents,
   getAgentV2FleetPlan,
   getLatestAgentV2FleetChangeSet,
+  listAgentV3RemediationPlans,
   listResumableAgentV2Runs,
   pauseAgentV2FleetPlan,
   pauseAgentV2Run,
+  purgeAgentV3Session,
   rejectAgentV2FleetPlan,
+  rejectAgentV3RemediationPlan,
   executeAgentV2FleetChangeSet,
   rollbackAgentV2FleetChangeSet,
+  rollbackAgentV3RemediationPlan,
   rejectAgentV2Run,
   replyAgentV2Run,
   requestAgentV2FleetApproval,
@@ -28,8 +33,10 @@ import {
   startAgentV2FleetPlan,
   startAgentV2Run,
   subscribeAgentV2Run,
+  toggleAgentV3RemediationPlanStep,
+  type AgentRunSubscription,
 } from "../../../lib/tauri/agent-v2";
-import type { AgentTimelineView, FleetApprovalV2, FleetChangeSetReview, FleetEventEnvelopeV2, FleetRunV2 } from "../../../types/agent-v2";
+import type { AgentTimelineView, FleetApprovalV2, FleetChangeSetReview, FleetEventEnvelopeV2, FleetRunV2, PlanApprovalMode, PlanRollbackReport, RemediationPlan } from "../../../types/agent-v2";
 import type { ServerProfile } from "../../../types/domain";
 import type { SessionState } from "../../../types/session";
 import { osLogoDictionary } from "../../../features/profiles/os-logo-data";
@@ -60,6 +67,8 @@ import { buildAgentMentionOptions } from "./agent-mention-options";
 import { parseFleetMentions, resolveFleetMentions } from "../../../lib/agent/fleet-mentions";
 import { FleetRunPanel } from "./FleetRunPanel";
 import { FleetChangeSetPanel } from "./FleetChangeSetPanel";
+import { RemediationPlanCard } from "./RemediationPlanCard";
+import { useContextPanelStore } from "../context-panel-store";
 
 type ServerTimeline = AgentTimelineView;
 
@@ -102,9 +111,16 @@ export function AgentPanel({ profile, sessionId, connected, state, onNewTerminal
   const sessionTabs = useSessionStore((store) => store.tabs);
   const mentionOptions = buildAgentMentionOptions(catalogProfiles, catalogGroups, sessionTabs);
   const lastSeqRef = useRef<Record<string, number>>({});
+  const subscriptionRef = useRef<AgentRunSubscription | null>(null);
   const fleetSeqRef = useRef(0);
+  const [remediationPlans, setRemediationPlans] = useState<RemediationPlan[]>([]);
+  const [rollbackReports, setRollbackReports] = useState<Record<string, PlanRollbackReport>>({});
+  const pendingPrompt = useContextPanelStore((store) => store.pendingPrompt);
+  const consumePendingPrompt = useContextPanelStore((store) => store.consumePendingPrompt);
 
-  const serverKey = profile?.id ?? "none";
+  // Isolate timelines by active SSH sessionId so multiple tabs to the same
+  // server never collide or overwrite each other's Agent conversation.
+  const serverKey = sessionId ?? profile?.id ?? "none";
   const selectedHistory = historySelection?.serverKey === serverKey ? historySelection.item : null;
   const model = byServer[serverKey] ?? EMPTY;
   const targetMismatch = !fleetRun && conversationTargets[serverKey] !== undefined &&
@@ -186,9 +202,30 @@ export function AgentPanel({ profile, sessionId, connected, state, onNewTerminal
   }, [serverKey]);
 
   const bindSubscription = useCallback(async (runId: string) => {
+    subscriptionRef.current?.unsubscribe();
+    subscriptionRef.current = null;
     const afterSeq = lastSeqRef.current[serverKey] ?? 0;
-    await subscribeAgentV2Run(runId, afterSeq, appendEvent);
+    subscriptionRef.current = await subscribeAgentV2Run(runId, afterSeq, appendEvent);
   }, [appendEvent, serverKey]);
+
+  useEffect(() => {
+    return () => {
+      subscriptionRef.current?.unsubscribe();
+      subscriptionRef.current = null;
+    };
+  }, [serverKey]);
+
+  useEffect(() => {
+    if (!model.runId) {
+      setRemediationPlans([]);
+      return;
+    }
+    let cancelled = false;
+    void listAgentV3RemediationPlans(model.runId)
+      .then((plans) => { if (!cancelled) setRemediationPlans(plans); })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [model.runId, model.events.length]);
 
   useEffect(() => {
     if (!sessionId || !profile) return;
@@ -468,6 +505,8 @@ export function AgentPanel({ profile, sessionId, connected, state, onNewTerminal
 
   const newConversation = () => {
     historyRequest.current += 1;
+    subscriptionRef.current?.unsubscribe();
+    subscriptionRef.current = null;
     setHistoryLoading(false);
     setConversationTargets((current) => ({ ...current, [serverKey]: profile ? [profile.id] : [] }));
     setHistorySelection(null);
@@ -478,11 +517,68 @@ export function AgentPanel({ profile, sessionId, connected, state, onNewTerminal
     setFleetChangeSet(null);
     setFleetEvents([]);
     setFleetErrorCode(null);
+    setRemediationPlans([]);
+    setRollbackReports({});
     fleetSeqRef.current = 0;
-    if (model.runId) void cancelAgentV2Run(model.runId).catch(() => undefined);
+    if (model.runId) {
+      void purgeAgentV3Session(model.runId).catch(() => {
+        if (model.runId) void cancelAgentV2Run(model.runId).catch(() => undefined);
+      });
+    }
     setByServer((current) => ({ ...current, [serverKey]: emptyTimeline() }));
     lastSeqRef.current[serverKey] = 0;
     window.dispatchEvent(new Event("runory:agent-done"));
+  };
+
+  const updatePlan = (updated: RemediationPlan) => {
+    setRemediationPlans((current) => current.map((item) => (item.id === updated.id ? updated : item)));
+  };
+
+  const handleTogglePlanStep = async (planId: string, stepId: string, selected: boolean) => {
+    setActionBusy(true);
+    try {
+      updatePlan(await toggleAgentV3RemediationPlanStep(planId, stepId, selected));
+    } catch (error) {
+      patch({ lastErrorCode: appErrorCode(error) });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleApprovePlan = async (plan: RemediationPlan, mode: PlanApprovalMode, sudoPassword?: string) => {
+    setActionBusy(true);
+    patch({ lastErrorCode: null });
+    try {
+      updatePlan(await approveAgentV3RemediationPlan(plan.id, plan.version, plan.planHash, mode, sudoPassword));
+    } catch (error) {
+      patch({ lastErrorCode: appErrorCode(error) });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleRejectPlan = async (planId: string, feedback?: string) => {
+    setActionBusy(true);
+    try {
+      updatePlan(await rejectAgentV3RemediationPlan(planId, feedback));
+    } catch (error) {
+      patch({ lastErrorCode: appErrorCode(error) });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleRollbackPlan = async (planId: string) => {
+    setActionBusy(true);
+    try {
+      const report = await rollbackAgentV3RemediationPlan(planId);
+      updatePlan(report.plan);
+      setRollbackReports((current) => ({ ...current, [planId]: report }));
+    } catch (error) {
+      patch({ lastErrorCode: appErrorCode(error) });
+    } finally {
+      setActionBusy(false);
+    }
   };
 
   const disconnected = profile !== null && !connected;
@@ -585,6 +681,18 @@ export function AgentPanel({ profile, sessionId, connected, state, onNewTerminal
           onApprove={() => void approvalAction(true)}
           onReject={() => void approvalAction(false)}
         />
+        {!targetMismatch && connected && remediationPlans.map((plan) => (
+          <RemediationPlanCard
+            key={plan.id}
+            plan={plan}
+            busy={actionBusy}
+            onToggleStep={(stepId, selected) => void handleTogglePlanStep(plan.id, stepId, selected)}
+            onApprove={(mode, sudoPassword) => void handleApprovePlan(plan, mode, sudoPassword)}
+            onReject={(feedback) => void handleRejectPlan(plan.id, feedback)}
+            onRollback={() => void handleRollbackPlan(plan.id)}
+            rollbackReport={rollbackReports[plan.id] ?? null}
+          />
+        ))}
         <AgentRunFooter events={model.events} nowEpochMs={nowEpochMs} />
       </>}
       <AgentRunError events={model.events} lastErrorCode={model.lastErrorCode} running={running} retrying={actionBusy} onRetry={!selectedHistory && !targetMismatch && connected ? () => void retryFailedRun() : undefined} />
@@ -598,6 +706,8 @@ export function AgentPanel({ profile, sessionId, connected, state, onNewTerminal
       disabled={!profile || !connected || paused || historyLoading || targetMismatch || model.runState === "awaiting_approval"}
       placeholder={model.pendingQuestion ? t("contextPanel.answerPlaceholder") : t("contextPanel.composerPlaceholder")}
       mentionOptions={mentionOptions}
+      prefillPrompt={pendingPrompt}
+      onPrefillConsumed={consumePendingPrompt}
     />}
   </div>;
 }

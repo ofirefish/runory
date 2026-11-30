@@ -559,6 +559,17 @@ impl ServerSessionManager {
         sftp.as_ref().cloned().ok_or(AppError::SftpNotOpen)
     }
 
+    pub(crate) async fn sftp_channel_or_open(
+        &self,
+        session_id: SessionId,
+    ) -> AppResult<Arc<SftpChannel>> {
+        if let Ok(channel) = self.sftp_channel(session_id).await {
+            return Ok(channel);
+        }
+        let _ = self.sftp_open(session_id).await?;
+        self.sftp_channel(session_id).await
+    }
+
     pub(crate) fn transfer_queue(&self) -> TransferQueue {
         self.transfers.clone()
     }
@@ -568,6 +579,16 @@ impl ServerSessionManager {
         session_id: SessionId,
         command: RemoteCommand,
     ) -> AppResult<RemoteExecResult> {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        self.exec_cancellable(session_id, command, rx).await
+    }
+
+    pub(crate) async fn exec_cancellable(
+        &self,
+        session_id: SessionId,
+        command: RemoteCommand,
+        cancellation: tokio::sync::watch::Receiver<bool>,
+    ) -> AppResult<RemoteExecResult> {
         let client = {
             let sessions = self.sessions.read().await;
             let session = sessions.get(&session_id).ok_or(AppError::SessionNotFound)?;
@@ -576,7 +597,11 @@ impl ServerSessionManager {
             }
             Arc::clone(&session.client)
         };
-        ExecChannel::run(client, command).await
+        ExecChannel::run_cancellable(client, command, cancellation).await
+    }
+
+    pub(crate) async fn has(&self, session_id: SessionId) -> bool {
+        self.sessions.read().await.contains_key(&session_id)
     }
 
     pub(crate) async fn profile_id(&self, session_id: SessionId) -> AppResult<uuid::Uuid> {

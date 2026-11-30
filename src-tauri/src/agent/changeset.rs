@@ -97,12 +97,18 @@ impl SessionChangeSetExecutor {
         }
     }
 
-    fn policy_context(&self) -> PolicyCheckContext {
+    async fn policy_context(&self) -> PolicyCheckContext {
+        let profile = self
+            .app
+            .state::<crate::profiles::ProfileService>()
+            .get(self.server_id)
+            .await
+            .ok();
         PolicyCheckContext {
             target: PolicyTarget {
                 server_id: self.server_id,
-                group_id: None,
-                environment: None,
+                group_id: profile.as_ref().and_then(|p| p.group_id),
+                environment: profile.and_then(|p| p.environment),
             },
             target_count: 1,
             execution_strategy: PolicyExecutionStrategy::Sequential,
@@ -129,8 +135,9 @@ impl ChangeSetExecutor for SessionChangeSetExecutor {
                 steps,
             })
             .await?;
+        let context = self.policy_context().await;
         let checked = changes
-            .check_policy(draft.id, draft.version, &policies, self.policy_context())
+            .check_policy(draft.id, draft.version, &policies, context)
             .await?;
         if checked
             .policy_evaluation

@@ -110,6 +110,7 @@ impl ProfileService {
             updated_at: now,
             last_connected_at: None,
             os_distribution: None,
+            environment: None,
         };
         profiles.push(profile.clone());
         self.profiles.save(&profiles).await?;
@@ -210,6 +211,7 @@ impl ProfileService {
                     updated_at: now,
                     last_connected_at,
                     os_distribution,
+                    environment: existing.environment.clone(),
                 };
                 profiles[index] = updated.clone();
                 profiles_updated += 1;
@@ -232,6 +234,7 @@ impl ProfileService {
                     updated_at: now,
                     last_connected_at: None,
                     os_distribution: None,
+                    environment: None,
                 };
                 profiles.push(created.clone());
                 profiles_created += 1;

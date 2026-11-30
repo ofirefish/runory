@@ -1,4 +1,4 @@
-import { Bot, PanelRightClose, PanelRightOpen } from "lucide-react";
+import { Bot, Maximize2, Minimize2, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ServerProfile } from "../../types/domain";
@@ -45,10 +45,17 @@ export function ContextPanel({ profile, jumpProfile, sessionId, state, connected
   const { t } = useTranslation();
   const open = useContextPanelStore((store) => store.visible);
   const tab = useContextPanelStore((store) => store.activeTab);
+  const focusMode = useContextPanelStore((store) => store.focusMode);
   const setOpen = useContextPanelStore((store) => store.setVisible);
   const setTab = useContextPanelStore((store) => store.setActiveTab);
+  const toggleFocusMode = useContextPanelStore((store) => store.toggleFocusMode);
   const [width, setWidth] = useState(loadWidth);
   const [agentRunning, setAgentRunning] = useState(false);
+  const [agentMounted, setAgentMounted] = useState(() => tab === "agent");
+
+  useEffect(() => {
+    if (tab === "agent") setAgentMounted(true);
+  }, [tab]);
 
   /**
    * Agent running dot on the [Agent] tab. The AgentPanel signals active
@@ -102,21 +109,47 @@ export function ContextPanel({ profile, jumpProfile, sessionId, state, connected
     window.addEventListener("pointerup", stop, { once: true });
   };
 
+  const handleToggleFocus = () => {
+    toggleFocusMode();
+    window.setTimeout(() => onResize(), 0);
+  };
+
   return open ? (
-    <aside className="context-panel" style={{ width, flexBasis: width }} aria-label={t("contextPanel.title")}>
-      <div className="inspector-resize-handle" role="separator" aria-label={t("shell.resizeInspector")} aria-orientation="vertical" onPointerDown={beginResize} />
-      <div className="context-panel-header-wrap">
-        <ContextPanelTabs active={tab} onChange={tabChanged} running={agentRunning} />
-        <button type="button" className="context-panel-toggle" aria-label={t("contextPanel.hide")} title={t("contextPanel.hide")} onClick={toggleOpen}><PanelRightClose size={16} /></button>
-      </div>
-      <div className="context-panel-content" id="context-panel-content">
-        {tab === "inspector"
-          ? <InspectorPanel profile={profile} jumpProfile={jumpProfile} state={state} connected={connected} onNewTerminal={onNewTerminal} onDisconnect={onDisconnect} onEdit={onEdit} />
-          : <Suspense fallback={<p className="p-4 text-[hsl(var(--muted))]" role="status">{t("common.loading")}</p>}>
-              <AgentPanel profile={profile} sessionId={sessionId} state={state} connected={connected} onNewTerminal={onNewTerminal} onSelectServer={onSelectServer} />
-            </Suspense>}
-      </div>
-    </aside>
+    <>
+      <div className="context-panel-backdrop" aria-hidden onClick={toggleOpen} />
+      <aside className={`context-panel${focusMode ? " focus-workspace" : ""}`} style={focusMode ? undefined : { width, flexBasis: width }} aria-label={t("contextPanel.title")}>
+        {!focusMode && <div className="inspector-resize-handle" role="separator" aria-label={t("shell.resizeInspector")} aria-orientation="vertical" onPointerDown={beginResize} />}
+        <div className="context-panel-header-wrap">
+          <ContextPanelTabs active={tab} onChange={tabChanged} running={agentRunning} />
+          <div className="context-panel-header-actions">
+            {tab === "agent" && (
+              <button
+                type="button"
+                className="context-panel-toggle"
+                aria-label={t(focusMode ? "contextPanel.exitFocus" : "contextPanel.enterFocus")}
+                title={t(focusMode ? "contextPanel.exitFocus" : "contextPanel.enterFocus")}
+                onClick={handleToggleFocus}
+              >
+                {focusMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+              </button>
+            )}
+            <button type="button" className="context-panel-toggle" aria-label={t("contextPanel.hide")} title={t("contextPanel.hide")} onClick={toggleOpen}><PanelRightClose size={16} /></button>
+          </div>
+        </div>
+        <div className="context-panel-content" id="context-panel-content">
+          <div className="context-panel-pane" hidden={tab !== "inspector"}>
+            <InspectorPanel profile={profile} jumpProfile={jumpProfile} state={state} connected={connected} onNewTerminal={onNewTerminal} onDisconnect={onDisconnect} onEdit={onEdit} />
+          </div>
+          {agentMounted && (
+            <div className="context-panel-pane" hidden={tab !== "agent"}>
+              <Suspense fallback={<p className="p-4 text-[hsl(var(--muted))]" role="status">{t("common.loading")}</p>}>
+                <AgentPanel profile={profile} sessionId={sessionId} state={state} connected={connected} onNewTerminal={onNewTerminal} onSelectServer={onSelectServer} />
+              </Suspense>
+            </div>
+          )}
+        </div>
+      </aside>
+    </>
   ) : (
     <aside className="context-panel-collapsed" aria-label={t("contextPanel.title")}>
       <button type="button" className="collapsed-tab" aria-label={t("agent.title")} title={t("agent.title")} onClick={openAgent}><Bot size={16} /></button>

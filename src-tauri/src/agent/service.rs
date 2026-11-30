@@ -53,6 +53,7 @@ type ControllerSlot = Arc<AsyncMutex<Option<V2Controller>>>;
 
 struct ActiveRun {
     cancel: watch::Sender<bool>,
+    pause: watch::Sender<bool>,
     controller: ControllerSlot,
     session_id: SessionId,
     server_id: Uuid,
@@ -80,7 +81,9 @@ impl AgentRuntimeV2Service {
     pub fn open(app_data_dir: &Path) -> AppResult<Self> {
         let path = app_data_dir.join("runory-agent.db");
         let database = Arc::new(SqliteAgentDatabase::open(&path).map_err(store_error)?);
-        database.recover_on_startup().map_err(store_error)?;
+        // Agent V3 ephemeral session policy: purge any leftover conversation
+        // content, command outputs, observations, or stale approvals from prior runs.
+        database.purge_ephemeral_sessions().map_err(store_error)?;
         database.recover_fleet_runs().map_err(store_error)?;
         let events = Arc::new(BroadcastingEventRepository::new(database.clone()));
         Ok(Self {
@@ -90,6 +93,22 @@ impl AgentRuntimeV2Service {
             active_fleets: Mutex::new(HashMap::new()),
             active_fleet_facts: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub async fn purge_session(&self, run_id: Uuid) -> AppResult<()> {
+        let _ = self.cancel(run_id).await;
+        self.database.purge_run(run_id).map_err(store_error)
+    }
+
+    pub fn purge_all_ephemeral(&self) -> AppResult<()> {
+        if let Ok(mut active) = self.active.lock() {
+            for (_, entry) in active.drain() {
+                let _ = entry.cancel.send(true);
+            }
+        }
+        self.database
+            .purge_ephemeral_sessions()
+            .map_err(store_error)
     }
 
     pub fn create_fleet_draft(
@@ -370,6 +389,7 @@ impl AgentRuntimeV2Service {
                 .ok_or(AppError::InvalidOperation)?;
             let hints = planning_hints_from_goal(&goal);
             let (cancel_tx, cancel_rx) = watch::channel(false);
+            let (pause_tx, pause_rx) = watch::channel(false);
             let mut config = self.controller_config(
                 app.clone(),
                 lease.target.session_id,
@@ -395,7 +415,8 @@ impl AgentRuntimeV2Service {
                 self.stores(),
                 config,
             )
-            .map_err(controller_error)?;
+            .map_err(controller_error)?
+            .with_pause(pause_rx);
             self.database
                 .record_history_target(lease.agent_run_id, lease.target.profile_id)
                 .map_err(store_error)?;
@@ -404,6 +425,7 @@ impl AgentRuntimeV2Service {
                 lease.agent_run_id,
                 ActiveRun {
                     cancel: cancel_tx,
+                    pause: pause_tx,
                     controller: controller_slot.clone(),
                     session_id: lease.target.session_id,
                     server_id: lease.target.profile_id,
@@ -434,7 +456,7 @@ impl AgentRuntimeV2Service {
         let run = fleets.get_mut(&id).ok_or(AppError::InvalidOperation)?;
         FleetCoordinatorV2::record_outcome(run, agent_run_id, outcome, error_code.clone(), now)
             .map_err(fleet_coordinator_error)?;
-        let event = FleetEventEnvelopeV2 {
+        let mut events = vec![FleetEventEnvelopeV2 {
             fleet_run_id: id,
             seq: self.next_fleet_event_seq(id)?,
             timestamp_ms: now,
@@ -442,11 +464,48 @@ impl AgentRuntimeV2Service {
             state: run.state,
             approval_id: None,
             code: error_code,
-        };
+        }];
+        // Close Verifying -> Succeeded once all stages have succeeded cleanly
+        // so Fleet runs never stall indefinitely in Verifying.
+        if run.state == FleetRunStateV2::Verifying {
+            FleetCoordinatorV2::complete_verification(run, true, now)
+                .map_err(fleet_coordinator_error)?;
+            let next_seq = events.last().map_or(1, |e| e.seq + 1);
+            events.push(FleetEventEnvelopeV2 {
+                fleet_run_id: id,
+                seq: next_seq,
+                timestamp_ms: now,
+                kind: FleetEventKindV2::StateChanged,
+                state: run.state,
+                approval_id: None,
+                code: Some("FLEET_VERIFIED".into()),
+            });
+        }
         self.database
-            .persist_fleet_schedule(run, &[], &[event])
+            .persist_fleet_schedule(run, &[], &events)
             .map_err(store_error)?;
         Ok(run.clone())
+    }
+
+    /// Unified Fleet V3 approval inbox: returns all currently pending child run
+    /// approvals across targets belonging to `fleet_run_id`.
+    pub(crate) fn fleet_pending_approvals(
+        &self,
+        fleet_run_id: Uuid,
+    ) -> AppResult<Vec<super::approval::ApprovalRequest>> {
+        let run = self.fleet_run(fleet_run_id)?;
+        let mut out = Vec::new();
+        for child in &run.children {
+            if let Some(child_run_id) = child.agent_run_id {
+                if let Some(pending) =
+                    ApprovalStore::pending_for_run(self.database.as_ref(), child_run_id)
+                        .map_err(store_error)?
+                {
+                    out.push(pending);
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) async fn pause_fleet(&self, id: Uuid) -> AppResult<Vec<Uuid>> {
@@ -592,13 +651,22 @@ impl AgentRuntimeV2Service {
     ) -> AppResult<Uuid> {
         let hints = planning_hints_from_goal(&goal);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (pause_tx, pause_rx) = watch::channel(false);
         let stores = self.stores();
         let config = self.controller_config(app.clone(), session_id, server_id, cancel_rx);
-        let reasoner = PlanningReasoner::new(gateway, hints.clone(), host_context.clone());
+        let skill_guidance =
+            if let Some(registry) = app.try_state::<crate::skills::SkillRegistry>() {
+                registry.enabled_prompt_guidance(6 * 1024).await
+            } else {
+                None
+            };
+        let reasoner = PlanningReasoner::new(gateway, hints.clone(), host_context.clone())
+            .with_skill_guidance(skill_guidance);
         let dispatcher =
             SessionToolDispatcher::new(app.clone(), session_id, server_id, cancel_tx.subscribe());
         let controller = V2Controller::new(&goal, reasoner, dispatcher, stores, config)
-            .map_err(controller_error)?;
+            .map_err(controller_error)?
+            .with_pause(pause_rx);
         let run_id = controller.run_id();
         self.database
             .record_history_target(run_id, server_id)
@@ -608,6 +676,7 @@ impl AgentRuntimeV2Service {
             run_id,
             ActiveRun {
                 cancel: cancel_tx.clone(),
+                pause: pause_tx,
                 controller: controller_slot.clone(),
                 session_id,
                 server_id,
@@ -633,23 +702,12 @@ impl AgentRuntimeV2Service {
         if pending.id != approval_id {
             return Err(AppError::InvalidOperation);
         }
-        let outcome = {
-            let active = self.active_entry(run_id)?;
-            let controller_slot = active.controller.clone();
-            let mut guard = controller_slot.lock().await;
-            if guard.is_none() {
-                *guard = Some(
-                    self.rehydrate(app.clone(), gateway.clone(), run_id, &active)
-                        .map_err(controller_error)?,
-                );
-            }
-            let controller = guard.as_mut().expect("controller");
-            controller
-                .approve(approval_id)
-                .await
-                .map_err(controller_error)?
-        };
-        self.finish_outcome(run_id, outcome).await
+        let active = self.active_entry(run_id)?;
+        let _ = active.pause.send(false);
+        Self::spawn_resume_action(app, gateway, run_id, active, move |controller| {
+            Box::pin(async move { controller.approve(approval_id).await })
+        });
+        Ok(())
     }
 
     pub async fn reject(
@@ -665,23 +723,12 @@ impl AgentRuntimeV2Service {
         if pending.id != approval_id {
             return Err(AppError::InvalidOperation);
         }
-        let outcome = {
-            let active = self.active_entry(run_id)?;
-            let controller_slot = active.controller.clone();
-            let mut guard = controller_slot.lock().await;
-            if guard.is_none() {
-                *guard = Some(
-                    self.rehydrate(app.clone(), gateway.clone(), run_id, &active)
-                        .map_err(controller_error)?,
-                );
-            }
-            let controller = guard.as_mut().expect("controller");
-            controller
-                .reject(approval_id)
-                .await
-                .map_err(controller_error)?
-        };
-        self.finish_outcome(run_id, outcome).await
+        let active = self.active_entry(run_id)?;
+        let _ = active.pause.send(false);
+        Self::spawn_resume_action(app, gateway, run_id, active, move |controller| {
+            Box::pin(async move { controller.reject(approval_id).await })
+        });
+        Ok(())
     }
 
     pub async fn reply(
@@ -691,33 +738,29 @@ impl AgentRuntimeV2Service {
         run_id: Uuid,
         text: String,
     ) -> AppResult<()> {
-        let outcome = {
-            let active = self.active_entry(run_id)?;
-            let controller_slot = active.controller.clone();
-            let mut guard = controller_slot.lock().await;
-            if guard.is_none() {
-                *guard = Some(
-                    self.rehydrate(app.clone(), gateway.clone(), run_id, &active)
-                        .map_err(controller_error)?,
-                );
-            }
-            let controller = guard.as_mut().expect("controller");
-            if AgentRunStore::get(self.database.as_ref(), run_id)
-                .map_err(store_error)?
-                .is_some_and(|run| run.state().is_terminal())
-            {
-                controller
-                    .continue_conversation(&text)
-                    .await
-                    .map_err(controller_error)?
-            } else {
-                controller
-                    .resume_with_user_input(&text)
-                    .await
-                    .map_err(controller_error)?
-            }
-        };
-        self.finish_outcome(run_id, outcome).await
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.len() > 8 * 1024 {
+            return Err(AppError::InvalidOperation);
+        }
+        let run = AgentRunStore::get(self.database.as_ref(), run_id)
+            .map_err(store_error)?
+            .ok_or(AppError::InvalidOperation)?;
+        let is_terminal = run.state().is_terminal();
+        if !is_terminal && run.state() != AgentRunStateV2::AwaitingUser {
+            return Err(AppError::InvalidOperation);
+        }
+        let active = self.active_entry(run_id)?;
+        let _ = active.pause.send(false);
+        Self::spawn_resume_action(app, gateway, run_id, active, move |controller| {
+            Box::pin(async move {
+                if is_terminal {
+                    controller.continue_conversation(&text).await
+                } else {
+                    controller.resume_with_user_input(&text).await
+                }
+            })
+        });
+        Ok(())
     }
 
     pub async fn retry(
@@ -726,29 +769,24 @@ impl AgentRuntimeV2Service {
         gateway: Arc<ModelGateway>,
         run_id: Uuid,
     ) -> AppResult<()> {
-        let outcome = {
-            let active = self.active_entry(run_id)?;
-            let controller_slot = active.controller.clone();
-            let mut guard = controller_slot.lock().await;
-            if guard.is_none() {
-                *guard = Some(
-                    self.rehydrate(app.clone(), gateway.clone(), run_id, &active)
-                        .map_err(controller_error)?,
-                );
-            }
-            let controller = guard.as_mut().expect("controller");
-            controller
-                .retry_after_failure()
-                .await
-                .map_err(controller_error)?
-        };
-        self.finish_outcome(run_id, outcome).await
+        let run = AgentRunStore::get(self.database.as_ref(), run_id)
+            .map_err(store_error)?
+            .ok_or(AppError::InvalidOperation)?;
+        if run.state() != AgentRunStateV2::Failed {
+            return Err(AppError::InvalidOperation);
+        }
+        let active = self.active_entry(run_id)?;
+        let _ = active.pause.send(false);
+        Self::spawn_resume_action(app, gateway, run_id, active, move |controller| {
+            Box::pin(async move { controller.retry_after_failure().await })
+        });
+        Ok(())
     }
 
     pub async fn cancel(&self, run_id: Uuid) -> AppResult<()> {
         if let Ok(active) = self.active_entry(run_id) {
             // Signal first so an in-flight drive_loop observes cancellation at
-            // the next yield / loop boundary without waiting on this lock.
+            // the next yield / select boundary without waiting on this lock.
             let _ = active.cancel.send(true);
             match active.controller.try_lock() {
                 Ok(mut guard) => {
@@ -782,9 +820,17 @@ impl AgentRuntimeV2Service {
 
     pub async fn pause(&self, run_id: Uuid) -> AppResult<()> {
         let active = self.active_entry(run_id)?;
-        let mut guard = active.controller.lock().await;
-        let controller = guard.as_mut().ok_or(AppError::InvalidOperation)?;
-        controller.pause().map_err(controller_error)
+        // Signal pause non-blockingly first so an in-flight drive_loop yields
+        // cleanly at its next safe boundary without deadlocking on the mutex.
+        let _ = active.pause.send(true);
+        if let Ok(mut guard) = active.controller.try_lock() {
+            if let Some(controller) = guard.as_mut() {
+                if controller.state() != AgentRunStateV2::Paused {
+                    let _ = controller.pause();
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn resume(
@@ -794,19 +840,11 @@ impl AgentRuntimeV2Service {
         run_id: Uuid,
     ) -> AppResult<()> {
         let active = self.active_entry(run_id)?;
-        let outcome = {
-            let controller_slot = active.controller.clone();
-            let mut guard = controller_slot.lock().await;
-            if guard.is_none() {
-                *guard = Some(
-                    self.rehydrate(app, gateway, run_id, &active)
-                        .map_err(controller_error)?,
-                );
-            }
-            let controller = guard.as_mut().expect("controller");
-            controller.resume().await.map_err(controller_error)?
-        };
-        self.finish_outcome(run_id, outcome).await
+        let _ = active.pause.send(false);
+        Self::spawn_resume_action(app, gateway, run_id, active, move |controller| {
+            Box::pin(async move { controller.resume().await })
+        });
+        Ok(())
     }
 
     pub fn register_resumable(
@@ -820,19 +858,39 @@ impl AgentRuntimeV2Service {
         if target_ids != vec![server_id] {
             return Err(AppError::InvalidOperation);
         }
-        if let Ok(active) = self.active_entry(run_id) {
-            return if active.session_id == session_id && active.server_id == server_id {
-                Ok(())
-            } else {
-                Err(AppError::InvalidOperation)
-            };
+        {
+            let mut active = self.active.lock().map_err(|_| AppError::Storage)?;
+            if let Some(entry) = active.get_mut(&run_id) {
+                if entry.server_id != server_id {
+                    return Err(AppError::InvalidOperation);
+                }
+                if entry.session_id == session_id {
+                    return Ok(());
+                }
+                // Rebind active run to the new SSH session on the same server.
+                // Dropping the cached controller forces rehydration with the new
+                // session_id and invalidates any approval bound to the old session.
+                entry.session_id = session_id;
+                let cleared = if let Ok(mut guard) = entry.controller.try_lock() {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                };
+                if !cleared {
+                    entry.controller = Arc::new(AsyncMutex::new(None));
+                }
+                return Ok(());
+            }
         }
         let hints = planning_hints_from_goal(goal);
         let (cancel_tx, _) = watch::channel(false);
+        let (pause_tx, _) = watch::channel(false);
         self.active.lock().map_err(|_| AppError::Storage)?.insert(
             run_id,
             ActiveRun {
                 cancel: cancel_tx,
+                pause: pause_tx,
                 controller: Arc::new(AsyncMutex::new(None)),
                 session_id,
                 server_id,
@@ -851,6 +909,7 @@ impl AgentRuntimeV2Service {
             .get(&run_id)
             .map(|entry| ActiveRun {
                 cancel: entry.cancel.clone(),
+                pause: entry.pause.clone(),
                 controller: entry.controller.clone(),
                 session_id: entry.session_id,
                 server_id: entry.server_id,
@@ -945,8 +1004,96 @@ impl AgentRuntimeV2Service {
                 controller.restore_facts_from_checkpoint(checkpoint);
             }
             controller.restore_pending_command_verification(pending_command_verification);
-            controller
+            controller.with_pause(active.pause.subscribe())
         })
+    }
+
+    fn spawn_resume_action<F>(
+        app: AppHandle,
+        gateway: Arc<ModelGateway>,
+        run_id: Uuid,
+        active: ActiveRun,
+        action: F,
+    ) where
+        F: for<'a> FnOnce(
+                &'a mut V2Controller,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<RunOutcome, AgentControllerError>>
+                        + Send
+                        + 'a,
+                >,
+            > + Send
+            + 'static,
+    {
+        tauri::async_runtime::spawn(async move {
+            let service = app.state::<AgentRuntimeV2Service>();
+            let outcome_result = {
+                let mut guard = active.controller.lock().await;
+                if guard.is_none() {
+                    match service.rehydrate(app.clone(), gateway, run_id, &active) {
+                        Ok(controller) => *guard = Some(controller),
+                        Err(error) => {
+                            let _ = Self::handle_spawn_result(&app, run_id, Err(error)).await;
+                            return;
+                        }
+                    }
+                }
+                let Some(controller) = guard.as_mut() else {
+                    return;
+                };
+                action(controller).await
+            };
+            Self::handle_spawn_result(&app, run_id, outcome_result).await;
+        });
+    }
+
+    async fn handle_spawn_result(
+        app: &AppHandle,
+        run_id: Uuid,
+        outcome_result: Result<RunOutcome, AgentControllerError>,
+    ) {
+        let service = app.state::<AgentRuntimeV2Service>();
+        let parent = service
+            .active_entry(run_id)
+            .ok()
+            .and_then(|entry| entry.fleet_parent);
+        let outcome = match outcome_result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if let Some(parent) = parent {
+                    let _ = service.record_fleet_child_outcome(
+                        parent.fleet_run_id,
+                        run_id,
+                        FleetChildOutcomeV2::Failed,
+                        Some(error.code().into()),
+                    );
+                }
+                if let Ok(mut active) = service.active.lock() {
+                    active.remove(&run_id);
+                }
+                return;
+            }
+        };
+        if service.finish_outcome(run_id, outcome).await.is_err() {
+            return;
+        }
+        if let Some(parent) = parent {
+            let gateway = app.state::<Arc<ModelGateway>>();
+            let sessions = app.state::<ServerSessionManager>();
+            let policies = app.state::<AgentPolicyService>();
+            let _ = service
+                .start_fleet_children(
+                    app.clone(),
+                    gateway.inner().clone(),
+                    parent.fleet_run_id,
+                    parent.approval_id,
+                    MAX_FLEET_ACTIVE_CHILDREN,
+                    &sessions,
+                    &policies,
+                )
+                .await;
+        }
     }
 
     fn spawn_drive(app: AppHandle, run_id: Uuid, controller_slot: ControllerSlot) {
@@ -958,47 +1105,7 @@ impl AgentRuntimeV2Service {
                 };
                 controller.run_to_interrupt().await
             };
-            let service = app.state::<AgentRuntimeV2Service>();
-            let parent = service
-                .active_entry(run_id)
-                .ok()
-                .and_then(|entry| entry.fleet_parent);
-            let outcome = match outcome_result {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    if let Some(parent) = parent {
-                        let _ = service.record_fleet_child_outcome(
-                            parent.fleet_run_id,
-                            run_id,
-                            FleetChildOutcomeV2::Failed,
-                            Some(error.code().into()),
-                        );
-                    }
-                    if let Ok(mut active) = service.active.lock() {
-                        active.remove(&run_id);
-                    }
-                    return;
-                }
-            };
-            if service.finish_outcome(run_id, outcome).await.is_err() {
-                return;
-            }
-            if let Some(parent) = parent {
-                let gateway = app.state::<Arc<ModelGateway>>();
-                let sessions = app.state::<ServerSessionManager>();
-                let policies = app.state::<AgentPolicyService>();
-                let _ = service
-                    .start_fleet_children(
-                        app.clone(),
-                        gateway.inner().clone(),
-                        parent.fleet_run_id,
-                        parent.approval_id,
-                        MAX_FLEET_ACTIVE_CHILDREN,
-                        &sessions,
-                        &policies,
-                    )
-                    .await;
-            }
+            Self::handle_spawn_result(&app, run_id, outcome_result).await;
         });
     }
 
@@ -1030,7 +1137,9 @@ impl AgentRuntimeV2Service {
                 RunOutcome::Failed { error_code } => {
                     Some((FleetChildOutcomeV2::Failed, Some((*error_code).into())))
                 }
-                RunOutcome::AwaitingUser { .. } | RunOutcome::AwaitingApproval { .. } => None,
+                RunOutcome::AwaitingUser { .. }
+                | RunOutcome::AwaitingApproval { .. }
+                | RunOutcome::Paused => None,
             };
             if let Some((child_outcome, error_code)) = child_outcome {
                 if let Ok(fleet) = self.record_fleet_child_outcome(

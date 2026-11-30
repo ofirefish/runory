@@ -356,3 +356,95 @@ export type AgentTimelineView = {
   running: boolean;
   lastErrorCode: string | null;
 };
+
+export type AgentAuditRecordV3 = {
+  auditId: string;
+  timestampEpochMs: number;
+  runId: string;
+  targetProfileId: string;
+  environment: string | null;
+  primitive: string;
+  actionSha256: string;
+  riskTier: string;
+  policyVersion: number;
+  policyDecision: string;
+  approvalOutcome: string | null;
+  exitCode: number | null;
+  durationMs: number;
+  errorCode: string | null;
+};
+
+export type ElevationCapability =
+  | "already_root"
+  | "passwordless_sudo"
+  | "password_required"
+  | "sudo_unavailable";
+
+export type ElevationProbeResult = {
+  uid: number | null;
+  capability: ElevationCapability;
+};
+
+export type RemediationPhase = "containment" | "remediation" | "hardening" | "verification";
+
+export type RemediationStepKind =
+  | { kind: "exec_command"; command: string; requiresElevation?: boolean; rollbackCommand?: string | null }
+  | { kind: "fs_patch"; path: string; expectedSha256: string; findText: string; replaceText: string; unifiedDiff: string }
+  | { kind: "fs_write"; path: string; expectedSha256: string | null; content: string; unifiedDiff: string }
+  | { kind: "verify_wait"; request: { command: string; delaySecs: number; pollIntervalSecs: number; maxAttempts: number; condition: { kind: string; value?: string } } };
+
+export type RemediationStepStatus = "pending" | "skipped" | "running" | "succeeded" | "failed" | "rolled_back";
+
+export type RemediationStep = {
+  id: string;
+  order: number;
+  phase: RemediationPhase;
+  title: string;
+  reason: string;
+  kind: RemediationStepKind;
+  riskTier: string;
+  optional: boolean;
+  selected: boolean;
+  reversible: boolean;
+  status: RemediationStepStatus;
+  outputPreview: string | null;
+  errorCode: string | null;
+};
+
+export type RemediationPlanState =
+  | "awaiting_approval"
+  | "executing"
+  | "completed"
+  | "partially_completed"
+  | "failed"
+  | "rolled_back"
+  | "rejected"
+  | "invalidated";
+
+export type RemediationPlan = {
+  id: string;
+  runId: string;
+  version: number;
+  planHash: string;
+  targetId: string;
+  sessionId: string;
+  policyVersion: number;
+  policyHash: string;
+  title: string;
+  summary: string;
+  steps: RemediationStep[];
+  state: RemediationPlanState;
+  rejectionFeedback: string | null;
+  createdAtEpochMs: number;
+};
+
+export type PlanApprovalMode =
+  | { mode: "all" }
+  | { mode: "single_step"; stepId: string };
+
+export type PlanRollbackReport = {
+  plan: RemediationPlan;
+  rolledBackStepIds: string[];
+  nonReversibleStepIds: string[];
+  failedRollbackStepIds: string[];
+};

@@ -1,5 +1,5 @@
-import { ChevronDown, ChevronRight } from "lucide-react";
-import { useMemo } from "react";
+import { Check, ChevronDown, ChevronRight, Copy } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { avatarInitials } from "../../../lib/avatar-initials";
 import type { AgentEventEnvelope, AgentV2DisplayContext, TimelineApproval } from "../../../types/agent-v2";
@@ -26,6 +26,19 @@ export function AgentTimeline({ events, displayContext, userAvatarUrl, userDispl
 }) {
   const { t } = useTranslation();
   const avatarLabel = useMemo(() => avatarInitials(userDisplayName || t("userMenu.localUser")), [t, userDisplayName]);
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const anchor = bottomRef.current;
+    if (!anchor) return;
+    const container = anchor.closest(".agent-panel-main");
+    if (container) {
+      const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+      if (distanceFromBottom > 160) return;
+    }
+    anchor.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [events.length, pendingApproval?.approvalId]);
+
   if (events.length === 0) return null;
   return <div className="agent-timeline" aria-label={t("contextPanel.timeline.label")}>
     {events.map((envelope) => {
@@ -48,7 +61,10 @@ export function AgentTimeline({ events, displayContext, userAvatarUrl, userDispl
       if (type === "assistant_message_added") {
         const text = String(payload.content ?? "");
         if (isDuplicateCommandAnalysis(events, envelope.seq, text)) return null;
-        return <div key={key} className="agent-answer"><AgentMarkdown content={text} /></div>;
+        return <div key={key} className="agent-answer">
+          <AgentMarkdown content={text} />
+          <CopyTextButton text={text} />
+        </div>;
       }
       if (type === "command_analysis_updated") {
         const text = String(payload.summary ?? "");
@@ -123,7 +139,25 @@ export function AgentTimeline({ events, displayContext, userAvatarUrl, userDispl
       return null;
     })}
     {!readOnly && pendingApproval && pendingApproval.kind !== "command" && <AgentApprovalCard approval={pendingApproval} busy={busy} onApprove={onApprove} onReject={onReject} />}
+    <div ref={bottomRef} aria-hidden />
   </div>;
+}
+
+function CopyTextButton({ text }: { text: string }) {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+  const handleCopy = () => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    }).catch(() => undefined);
+  };
+  return (
+    <button type="button" className="agent-copy-btn" onClick={handleCopy} aria-label={t("common.copy")} title={t("common.copy")}>
+      {copied ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
+      <span>{copied ? t("contextPanel.copied") : t("common.copy")}</span>
+    </button>
+  );
 }
 
 function isDuplicateCommandAnalysis(events: AgentEventEnvelope[], assistantSeq: number, text: string): boolean {

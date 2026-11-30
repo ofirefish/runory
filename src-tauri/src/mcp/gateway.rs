@@ -41,6 +41,10 @@ pub(crate) struct McpToolPermission {
     pub enabled: bool,
     #[serde(default)]
     pub requires_arguments: bool,
+    /// Preserved JSON Schema (`inputSchema`) from MCP `tools/list` so Agent V3
+    /// can supply typed arguments instead of empty `{}` objects.
+    #[serde(default)]
+    pub input_schema: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -443,6 +447,7 @@ impl McpGateway {
                         .get("required")
                         .and_then(Value::as_array)
                         .is_some_and(|required| !required.is_empty()),
+                    input_schema: Some(Value::Object(input_schema.clone())),
                 });
             }
             cursor = value
@@ -798,10 +803,17 @@ fn valid_tool_name(value: &str) -> bool {
 fn valid_endpoint(value: &str) -> bool {
     if value.len() > 2048
         || value.contains('@')
-        || value
-            .chars()
-            .any(|item| item.is_control() || item.is_whitespace())
+        || value.chars().any(char::is_control)
     {
+        return false;
+    }
+    if let Some(rest) = value.strip_prefix("stdio://") {
+        // Desktop-only stdio MCP server command (program path/name without shell metacharacters).
+        let program = rest.split_whitespace().next().unwrap_or("");
+        return !program.is_empty()
+            && !rest.chars().any(|c| matches!(c, '|' | '&' | ';' | '`' | '$' | '<' | '>' | '\n' | '\r'));
+    }
+    if value.chars().any(char::is_whitespace) {
         return false;
     }
     value.starts_with("https://")

@@ -1,5 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
+  AgentAuditRecordV3,
   AgentEventEnvelope,
   AgentHistoryDetail,
   AgentV2FleetTargetBinding,
@@ -8,6 +9,7 @@ import type {
   AgentV2FleetTargetRequest,
   AgentV2ResumableRun,
   AgentV2StartResponse,
+  ElevationProbeResult,
   FleetRunV2,
   FleetApprovalV2,
   FleetEventEnvelopeV2,
@@ -15,6 +17,9 @@ import type {
   FleetChangeSetDraftRequest,
   FleetChangeSetReview,
   FleetMultiChangeSet,
+  PlanApprovalMode,
+  PlanRollbackReport,
+  RemediationPlan,
 } from "../../types/agent-v2";
 
 export const listAgentHistory = (targetId: string | null) =>
@@ -26,17 +31,31 @@ export const getAgentHistory = (runId: string) =>
 export const startAgentV2Run = (sessionId: string, goal: string) =>
   invoke<AgentV2StartResponse>("agent_v2_run_start", { request: { sessionId, goal } });
 
-export const subscribeAgentV2Run = (
+export type AgentRunSubscription = {
+  unsubscribe: () => void;
+};
+
+export const subscribeAgentV2Run = async (
   runId: string,
   afterSeq: number,
   onEvent: (event: AgentEventEnvelope) => void,
-) => {
+): Promise<AgentRunSubscription> => {
+  let active = true;
   const onEventChannel = new Channel<AgentEventEnvelope>();
-  onEventChannel.onmessage = onEvent;
-  return invoke<void>("agent_v2_run_subscribe", {
+  onEventChannel.onmessage = (envelope) => {
+    if (!active) return;
+    onEvent(envelope);
+  };
+  await invoke<void>("agent_v2_run_subscribe", {
     request: { runId, afterSeq },
     onEvent: onEventChannel,
   });
+  return {
+    unsubscribe: () => {
+      active = false;
+      onEventChannel.onmessage = () => {};
+    },
+  };
 };
 
 export const approveAgentV2Run = (runId: string, approvalId: string) =>
@@ -155,3 +174,52 @@ export const continueAgentV2FleetPlan = (fleetRunId: string, approvalId: string)
 
 export const cancelAgentV2FleetPlan = (fleetRunId: string) =>
   invoke<string[]>("agent_v2_fleet_plan_cancel", { fleetRunId });
+
+export const purgeAgentV3Session = (runId: string | null) =>
+  invoke<void>("agent_v3_session_purge", { runId });
+
+export const listAgentV3Audit = (limit = 100) =>
+  invoke<AgentAuditRecordV3[]>("agent_v3_audit_list", { limit });
+
+export const clearAgentV3Audit = () =>
+  invoke<void>("agent_v3_audit_clear");
+
+export const probeAgentV3Elevation = (sessionId: string) =>
+  invoke<ElevationProbeResult>("agent_v3_elevation_probe", { sessionId });
+
+export const getAgentV3RemediationPlan = (planId: string) =>
+  invoke<RemediationPlan>("agent_v3_remediation_plan_get", { planId });
+
+export const listAgentV3RemediationPlans = (runId: string) =>
+  invoke<RemediationPlan[]>("agent_v3_remediation_plan_list", { runId });
+
+export const toggleAgentV3RemediationPlanStep = (
+  planId: string,
+  stepId: string,
+  selected: boolean,
+) =>
+  invoke<RemediationPlan>("agent_v3_remediation_plan_toggle_step", {
+    request: { planId, stepId, selected },
+  });
+
+export const approveAgentV3RemediationPlan = (
+  planId: string,
+  version: number,
+  planHash: string,
+  mode: PlanApprovalMode,
+  sudoPassword?: string | null,
+) =>
+  invoke<RemediationPlan>("agent_v3_remediation_plan_approve", {
+    request: { planId, version, planHash, mode, sudoPassword: sudoPassword ?? null },
+  });
+
+export const rejectAgentV3RemediationPlan = (
+  planId: string,
+  feedback?: string | null,
+) =>
+  invoke<RemediationPlan>("agent_v3_remediation_plan_reject", {
+    request: { planId, feedback: feedback ?? null },
+  });
+
+export const rollbackAgentV3RemediationPlan = (planId: string) =>
+  invoke<PlanRollbackReport>("agent_v3_remediation_plan_rollback", { planId });

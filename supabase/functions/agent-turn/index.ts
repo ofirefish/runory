@@ -41,6 +41,7 @@ type AgentTurnRequest = {
   observations: Observation[];
   userReplies: string[];
   hostContext?: HostContext | null;
+  verificationRequired?: boolean;
   maxOutputTokens: number;
 };
 
@@ -233,9 +234,13 @@ function messagesFor(request: AgentTurnRequest): Array<{ role: "system" | "user"
     })),
     userReplies: request.userReplies.map(redactSecrets),
     hostContext: request.hostContext ?? null,
+    verificationRequired: Boolean(request.verificationRequired),
   };
+  const verificationInstruction = request.verificationRequired
+    ? " RUNTIME REQUIREMENT: A mutating or unknown command was executed. You MUST propose a read-only verification command next before using action answer."
+    : "";
   return [
-    { role: "system", content: systemPrompt(request.language) },
+    { role: "system", content: systemPrompt(request.language) + verificationInstruction },
     { role: "user", content: JSON.stringify(safePayload) },
   ];
 }
@@ -404,7 +409,7 @@ Deno.serve(async (incoming: Request) => {
   let reservedRequestId: string | null = null;
   try {
     const messages = messagesFor(payload);
-    const estimatedInputTokens = new TextEncoder().encode(JSON.stringify(messages)).byteLength;
+    const estimatedInputTokens = Math.max(1, Math.ceil(new TextEncoder().encode(JSON.stringify(messages)).byteLength / 3));
     await rpc<number>(supabaseUrl, backendKey, "billing_release_expired_ai_holds", {
       target_organization_id: payload.organizationId,
     });

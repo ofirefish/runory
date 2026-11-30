@@ -1017,6 +1017,7 @@ fn persisted_tool_name(value: &str) -> AppResult<&'static str> {
         "service.restart" => Ok("service.restart"),
         "service.reload" => Ok("service.reload"),
         "nginx.reload" => Ok("nginx.reload"),
+        "docker.restart" => Ok("docker.restart"),
         _ => Err(AppError::Storage),
     }
 }
@@ -1026,6 +1027,7 @@ fn persisted_verification_code(value: &str) -> AppResult<&'static str> {
         "read-back-exact-content" => Ok("read-back-exact-content"),
         "service-active" => Ok("service-active"),
         "nginx-test-before-and-after" => Ok("nginx-test-before-and-after"),
+        "container-running" => Ok("container-running"),
         _ => Err(AppError::Storage),
     }
 }

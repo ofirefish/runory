@@ -1,10 +1,9 @@
 //! Agent Runtime V2 (AR2-A…AR2-E: domain, loop, interrupt/resume, SQLite, IPC).
 
 mod approval;
-// Bounded artifact retrieval is implemented and tested, but its model-facing
-// tool registration belongs to a later Runtime V2 integration step.
 #[allow(dead_code)]
-mod artifact;
+pub(crate) mod artifact;
+pub(crate) mod audit;
 mod broadcast;
 mod changeset;
 mod checkpoint;
@@ -13,30 +12,38 @@ mod command_loop;
 mod controller;
 mod decision;
 mod dispatch;
+pub(crate) mod elevation;
 mod event;
 mod facts;
 mod fleet_changeset;
 mod fleet_control;
 mod fleet_facts;
-// Scheduling is Rust-only groundwork; Tauri exposure intentionally waits for
-// the child Runtime V2 driver so React can never become the scheduler.
 #[allow(dead_code)]
 mod fleet_coordinator;
 mod fleet_run;
 mod fleet_target;
 mod gate;
 mod metrics;
+#[allow(dead_code)]
+pub(crate) mod primitives;
 mod reasoner;
 mod reasoner_planning;
+pub(crate) mod redaction;
+pub(crate) mod remediation_plan;
 mod regression;
 mod repository;
 mod routing;
 mod run;
 mod service;
-mod session_dispatch;
+pub(crate) mod session_dispatch;
+pub mod shell_ast;
 mod sqlite;
 mod state;
 mod tool_error;
+pub(crate) mod transport;
+#[cfg(test)]
+mod v3_qualification;
+pub(crate) mod verify;
 
 pub use approval::{
     validate_pending_approval, ApprovalInvalidationReason, ApprovalRequest, ApprovalRequestState,

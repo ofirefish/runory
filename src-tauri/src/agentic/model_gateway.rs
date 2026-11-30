@@ -189,6 +189,8 @@ struct ChatChoice {
 #[derive(Debug, Deserialize)]
 struct ChatMessage {
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,6 +228,8 @@ pub(crate) struct ManagedAgentTurnInput {
     pub user_replies: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_context: Option<ManagedAgentHostContext>,
+    #[serde(default)]
+    pub verification_required: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -596,7 +600,7 @@ impl ModelGateway {
         }
         with_transient_model_retries(|| async {
             let (content, _, _) = self
-                .complete_json_turn(AGENT_TURN_SYSTEM_PROMPT, history.to_vec(), 1024)
+                .complete_json_turn(AGENT_TURN_SYSTEM_PROMPT, history.to_vec(), 4096)
                 .await?;
             Ok(content)
         })
@@ -637,6 +641,7 @@ impl ModelGateway {
             Language::ZhCn => "zh-CN",
         };
         let round = input.round;
+        let verification_required = input.verification_required;
         with_transient_model_retries(|| {
             let observations = observations.clone();
             let user_replies = user_replies.clone();
@@ -665,7 +670,8 @@ impl ModelGateway {
                         "observations": observations,
                         "userReplies": user_replies,
                         "hostContext": host_context,
-                        "maxOutputTokens": 1024
+                        "verificationRequired": verification_required,
+                        "maxOutputTokens": 4096
                     }))
                     .send()
                     .await
@@ -720,6 +726,12 @@ impl ModelGateway {
         }
         if let Some(api_key) = config.api_key.as_ref() {
             return Ok(Zeroizing::new(api_key.to_string()));
+        }
+        // Keyless local/LAN OpenAI-compatible servers (Ollama, LM Studio, vLLM).
+        if config.kind == ModelProviderKind::OpenAiCompatible
+            && is_local_or_lan_http(&config.base_url)
+        {
+            return Ok(Zeroizing::new(String::new()));
         }
         Err(AppError::ModelAuthFailed)
     }
@@ -791,29 +803,41 @@ impl ModelGateway {
         }
         let mut request_messages = vec![json!({ "role": "system", "content": system })];
         request_messages.extend(messages);
+        let reasoning_openai = is_openai_reasoning_model(&config.model);
         let mut body = json!({
             "model": config.model,
             "messages": request_messages,
-            "response_format": { "type": "json_object" },
-            "max_tokens": max_tokens,
             "stream": false
         });
-        // Kimi models constrain sampling parameters; keep their provider defaults.
-        if config.kind != ModelProviderKind::Kimi {
-            body["temperature"] = json!(0.2);
+        if !is_local_or_lan_http(&config.base_url) {
+            body["response_format"] = json!({ "type": "json_object" });
+        }
+        if reasoning_openai {
+            body["max_completion_tokens"] = json!(max_tokens);
+        } else {
+            body["max_tokens"] = json!(max_tokens);
+            // Kimi models constrain sampling parameters; keep their provider defaults.
+            if config.kind != ModelProviderKind::Kimi {
+                body["temperature"] = json!(0.2);
+            }
+        }
+        if config.kind == ModelProviderKind::DeepSeek
+            && !config.model.to_ascii_lowercase().contains("reasoner")
+        {
+            body["thinking"] = json!({ "type": "disabled" });
         }
         // Keep MiniMax's private reasoning outside the content consumed by the runtime.
         if config.kind == ModelProviderKind::MiniMax {
             body["reasoning_split"] = json!(true);
         }
-        let response = self
+        let mut req = self
             .client
             .post(completion_endpoint(&config.base_url)?)
-            .bearer_auth(token.as_str())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| AppError::ModelUnavailable)?;
+            .json(&body);
+        if !token.is_empty() {
+            req = req.bearer_auth(token.as_str());
+        }
+        let response = req.send().await.map_err(map_model_transport_error)?;
         parse_chat_completion_response(response).await
     }
 
@@ -836,9 +860,10 @@ impl ModelGateway {
                 Some(json!({ "role": role, "content": content }))
             })
             .collect::<Vec<_>>();
+        let endpoint = anthropic_messages_endpoint(&config.base_url)?;
         let response = self
             .client
-            .post("https://api.anthropic.com/v1/messages")
+            .post(endpoint)
             .header("x-api-key", api_key)
             .header("anthropic-version", "2023-06-01")
             .json(&json!({
@@ -850,7 +875,7 @@ impl ModelGateway {
             }))
             .send()
             .await
-            .map_err(|_| AppError::ModelUnavailable)?;
+            .map_err(map_model_transport_error)?;
         parse_anthropic_messages(response).await
     }
 
@@ -874,7 +899,7 @@ impl ModelGateway {
         let response = request
             .send()
             .await
-            .map_err(|_| AppError::ModelUnavailable)?;
+            .map_err(map_model_transport_error)?;
         parse_chatgpt_responses(response).await
     }
 }
@@ -987,8 +1012,20 @@ async fn parse_chat_completion_response(
     let content = response
         .choices
         .first()
-        .and_then(|choice| choice.message.content.clone())
-        .filter(|content| !content.trim().is_empty())
+        .and_then(|choice| {
+            choice
+                .message
+                .content
+                .clone()
+                .filter(|c| !c.trim().is_empty())
+                .or_else(|| {
+                    choice
+                        .message
+                        .reasoning_content
+                        .clone()
+                        .filter(|c| !c.trim().is_empty())
+                })
+        })
         .ok_or(AppError::ModelResponseInvalid)?;
     let usage = response.usage.unwrap_or(ChatUsage {
         prompt_tokens: None,
@@ -1293,7 +1330,9 @@ fn apply_provider_defaults(config: &mut ModelProviderConfig) {
             }
         }
         ModelProviderKind::OpenAi => {
-            config.base_url = "https://api.openai.com/v1".into();
+            if config.base_url.is_empty() {
+                config.base_url = "https://api.openai.com/v1".into();
+            }
             if config.model.is_empty() {
                 config.model = "gpt-4.1-mini".into();
             }
@@ -1302,7 +1341,9 @@ fn apply_provider_defaults(config: &mut ModelProviderConfig) {
             }
         }
         ModelProviderKind::Anthropic => {
-            config.base_url = "https://api.anthropic.com".into();
+            if config.base_url.is_empty() {
+                config.base_url = "https://api.anthropic.com".into();
+            }
             if config.model.is_empty() {
                 config.model = "claude-sonnet-4-5".into();
             }
@@ -1311,7 +1352,9 @@ fn apply_provider_defaults(config: &mut ModelProviderConfig) {
             }
         }
         ModelProviderKind::Google => {
-            config.base_url = "https://generativelanguage.googleapis.com/v1beta/openai".into();
+            if config.base_url.is_empty() {
+                config.base_url = "https://generativelanguage.googleapis.com/v1beta/openai".into();
+            }
             if config.model.is_empty() {
                 config.model = "gemini-2.5-flash".into();
             }
@@ -1368,10 +1411,66 @@ fn validate_api_key(value: &str) -> AppResult<()> {
     }
 }
 
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    name.starts_with("o1") || name.starts_with("o3") || name.starts_with("o4")
+}
+
+fn is_local_or_lan_host(host: &str) -> bool {
+    if matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let [a, b, _, _] = ip.octets();
+        return a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b));
+    }
+    false
+}
+
+fn is_local_or_lan_http(base_url: &str) -> bool {
+    Url::parse(base_url)
+        .ok()
+        .and_then(|u| {
+            (u.scheme() == "http")
+                .then(|| u.host_str().is_some_and(is_local_or_lan_host))
+        })
+        .unwrap_or(false)
+}
+
+fn anthropic_messages_endpoint(base_url: &str) -> AppResult<Url> {
+    let trimmed = if base_url.trim().is_empty() {
+        "https://api.anthropic.com"
+    } else {
+        base_url.trim()
+    };
+    let parsed = Url::parse(trimmed).map_err(|_| AppError::ModelInvalid)?;
+    let host = parsed.host_str().ok_or(AppError::ModelInvalid)?;
+    let local_http = parsed.scheme() == "http" && is_local_or_lan_host(host);
+    if (parsed.scheme() != "https" && !local_http)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(AppError::ModelInvalid);
+    }
+    if parsed.path().trim_end_matches('/').ends_with("/v1/messages") {
+        return Ok(parsed);
+    }
+    let suffix = if parsed.path().trim_end_matches('/').ends_with("/v1") {
+        "/messages"
+    } else {
+        "/v1/messages"
+    };
+    Url::parse(&format!("{}{suffix}", trimmed.trim_end_matches('/')))
+        .map_err(|_| AppError::ModelInvalid)
+}
+
 fn completion_endpoint(base_url: &str) -> AppResult<Url> {
     let parsed = Url::parse(base_url).map_err(|_| AppError::ModelInvalid)?;
     let host = parsed.host_str().ok_or(AppError::ModelInvalid)?;
-    let local_http = parsed.scheme() == "http" && matches!(host, "localhost" | "127.0.0.1" | "::1");
+    let local_http = parsed.scheme() == "http" && is_local_or_lan_host(host);
     if (parsed.scheme() != "https" && !local_http)
         || !parsed.username().is_empty()
         || parsed.password().is_some()

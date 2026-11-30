@@ -26,6 +26,7 @@ fn profile() -> ServerProfile {
         updated_at: String::new(),
         last_connected_at: None,
         os_distribution: None,
+        environment: None,
     }
 }
 

@@ -36,10 +36,17 @@ pub enum Authorization {
     Blocked { reason_code: String },
 }
 
-/// Commands are never auto-authorized. Rust supplies the sealed policy
-/// identity and the deterministic risk label used for exact approval binding.
+/// Deterministic Rust authorization for an AST-classified command.
+/// - `AutoAllow`: AST-proven pure read (`L0`/`L1`) permitted by Policy in default mode.
+/// - `RequireApproval`: `L2` mutating/unknown command or policy-gated read.
+/// - `Blocked`: `L3` destructive critical command or explicit `PolicyDecision::Deny`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandAuthorization {
+    AutoAllow {
+        risk: String,
+        policy_version: u64,
+        policy_hash: String,
+    },
     RequireApproval {
         risk: String,
         policy_version: u64,

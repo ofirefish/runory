@@ -1,3 +1,5 @@
+> **SUPERSEDED / HISTORICAL ARCHIVE**: 本文记录早期 Runtime V2 迁移前审计，已被下一代统一架构规范 **[`AGENT_ARCHITECTURE.md`](../AGENT_ARCHITECTURE.md)（Agent V3）** 取代，仅保留作历史参考。
+
 # Agent Runtime V2 — Architecture Audit & Migration Plan
 
 > Date: 2026-09-02

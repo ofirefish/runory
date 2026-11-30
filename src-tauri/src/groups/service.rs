@@ -233,6 +233,7 @@ mod tests {
                 updated_at: timestamp(),
                 last_connected_at: None,
                 os_distribution: None,
+                environment: None,
             }])
             .await
             .expect("save profile");

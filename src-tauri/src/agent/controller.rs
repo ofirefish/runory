@@ -113,6 +113,7 @@ pub enum RunOutcome {
         approval_id: Uuid,
         tool_call_id: Uuid,
     },
+    Paused,
     Cancelled,
     Failed {
         error_code: &'static str,
@@ -204,6 +205,7 @@ pub struct AgentController<R: Reasoner, D: ToolDispatcher> {
     session_id: Option<SessionId>,
     budget: RunBudget,
     cancellation: watch::Receiver<bool>,
+    pause_rx: Option<watch::Receiver<bool>>,
     observations: Vec<Observation>,
     evidence: Vec<Evidence>,
     working_facts: WorkingFactSet,
@@ -216,7 +218,9 @@ pub struct AgentController<R: Reasoner, D: ToolDispatcher> {
     pending_command_analysis: Option<Uuid>,
     /// Bounded recoveries for flaky model JSON / empty replies before failing.
     consecutive_reasoner_recoveries: u32,
-    loop_started_at: Option<Instant>,
+    /// Active execution time accumulated across drive segments, excluding human wait.
+    active_elapsed_ms: u64,
+    segment_started_at: Option<Instant>,
 }
 
 impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
@@ -256,6 +260,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             session_id: config.session_id,
             budget: config.budget,
             cancellation: config.cancellation,
+            pause_rx: None,
             observations: Vec::new(),
             evidence: Vec::new(),
             working_facts: WorkingFactSet::default(),
@@ -267,7 +272,8 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             pending_command_verification: false,
             pending_command_analysis: None,
             consecutive_reasoner_recoveries: 0,
-            loop_started_at: None,
+            active_elapsed_ms: 0,
+            segment_started_at: None,
         };
         controller.emit(AgentEvent::RunCreated)?;
         controller.emit(AgentEvent::UserMessageAdded {
@@ -295,9 +301,6 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             return Err(AgentControllerError::InvalidGoal);
         }
         let (goal, _) = redact_secrets(trimmed);
-        let started = Instant::now()
-            .checked_sub(std::time::Duration::from_millis(elapsed_ms))
-            .unwrap_or_else(Instant::now);
         let run_id = run.id();
         Ok(Self {
             run,
@@ -317,6 +320,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             session_id: config.session_id,
             budget: config.budget,
             cancellation: config.cancellation,
+            pause_rx: None,
             observations,
             evidence: Vec::new(),
             working_facts: WorkingFactSet::default(),
@@ -328,7 +332,8 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             pending_command_verification: false,
             pending_command_analysis: None,
             consecutive_reasoner_recoveries: 0,
-            loop_started_at: Some(started),
+            active_elapsed_ms: elapsed_ms,
+            segment_started_at: None,
         })
     }
 
@@ -384,6 +389,20 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         self.pending_command_verification = required;
     }
 
+    pub fn with_pause(mut self, pause: watch::Receiver<bool>) -> Self {
+        self.pause_rx = Some(pause);
+        self
+    }
+
+    fn is_pause_requested(&self) -> bool {
+        self.pause_rx.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    fn current_elapsed_ms(&self) -> u64 {
+        self.active_elapsed_ms
+            .saturating_add(self.segment_started_at.map(elapsed_ms).unwrap_or(0))
+    }
+
     #[cfg(test)]
     fn working_fact_count(&self) -> usize {
         self.working_facts.len()
@@ -425,8 +444,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         }
         self.transition(AgentRunStateV2::Paused)?;
         self.emit(AgentEvent::RunPaused)?;
-        let started = self.loop_started_at.unwrap_or_else(Instant::now);
-        self.save_checkpoint(None, started)?;
+        self.save_checkpoint(None)?;
         Ok(())
     }
 
@@ -440,8 +458,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         }
         self.transition(AgentRunStateV2::Running)?;
         self.emit(AgentEvent::RunResumed)?;
-        let started = self.loop_started_at.unwrap_or_else(Instant::now);
-        self.drive_loop(started).await
+        self.drive_segment().await
     }
 
     /// Runs the loop until Completed / Failed / Cancelled or a durable
@@ -453,8 +470,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             self.transition(AgentRunStateV2::Running)?;
             self.emit(AgentEvent::RunStarted)?;
         }
-        let started = *self.loop_started_at.get_or_insert_with(Instant::now);
-        self.drive_loop(started).await
+        self.drive_segment().await
     }
 
     /// Retries reasoning on the same failed `AgentRun` after a transient
@@ -474,8 +490,11 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         }
         self.run.begin_user_turn()?;
         self.run_store.save(&self.run)?;
-        let started = Instant::now();
-        self.loop_started_at = Some(started);
+        self.rounds_used = 0;
+        self.tool_calls_used = 0;
+        self.active_elapsed_ms = 0;
+        self.segment_started_at = None;
+        self.consecutive_reasoner_recoveries = 0;
         self.pending_command_analysis = None;
         self.observations.push(Observation {
             tool_call_id: None,
@@ -492,8 +511,8 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             summary: "Retrying after a transient model or infrastructure failure".into(),
         })?;
         self.emit(AgentEvent::RunResumed)?;
-        self.save_checkpoint(None, started)?;
-        self.drive_loop(started).await
+        self.save_checkpoint(None)?;
+        self.drive_segment().await
     }
 
     /// Starts an explicitly requested turn in a finished conversation. Old
@@ -521,8 +540,8 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         self.run_store.save(&self.run)?;
         self.rounds_used = 0;
         self.tool_calls_used = 0;
-        let started = Instant::now();
-        self.loop_started_at = Some(started);
+        self.active_elapsed_ms = 0;
+        self.segment_started_at = None;
         self.pending_command_analysis = None;
         for target in &self.target_ids {
             self.working_facts.invalidate_target(*target);
@@ -541,8 +560,8 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             detail: Some(content),
         });
         self.emit(AgentEvent::RunResumed)?;
-        self.save_checkpoint(None, started)?;
-        self.drive_loop(started).await
+        self.save_checkpoint(None)?;
+        self.drive_segment().await
     }
 
     /// Continues a run parked in `AwaitingUser` after the user replies.
@@ -573,8 +592,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         });
         self.emit(AgentEvent::RunResumed)?;
         self.transition(AgentRunStateV2::Reasoning)?;
-        let started = self.loop_started_at.expect("loop clock initialized");
-        self.drive_loop(started).await
+        self.drive_segment().await
     }
 
     /// Grants a pending approval and executes the bound action on the same run.
@@ -625,8 +643,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             self.record_outcome(outcome)?;
         }
         self.emit(AgentEvent::RunResumed)?;
-        let started = self.loop_started_at.expect("loop clock initialized");
-        self.drive_loop(started).await
+        self.drive_segment().await
     }
 
     /// Rejects a pending approval; rejection becomes an Observation and the
@@ -668,14 +685,12 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         });
         self.transition(AgentRunStateV2::Reasoning)?;
         self.emit(AgentEvent::RunResumed)?;
-        let started = self.loop_started_at.expect("loop clock initialized");
-        self.drive_loop(started).await
+        self.drive_segment().await
     }
 
     async fn request_command_approval(
         &mut self,
         command: PreparedCommandProposal,
-        started: Instant,
     ) -> Result<Option<RunOutcome>, AgentControllerError> {
         self.emit(AgentEvent::ProgressUpdated {
             summary: command.reason_summary.clone(),
@@ -719,6 +734,29 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         }
 
         let (policy_version, policy_hash) = match self.gate.authorize_command(&command).await {
+            CommandAuthorization::AutoAllow { .. } => {
+                // Agent V3 autonomous-read path: AST-proven pure read authorized by Policy.
+                self.transition(AgentRunStateV2::Acting)?;
+                self.emit(AgentEvent::CommandStarted {
+                    command_id: command.command_id,
+                })?;
+                let outcome = self
+                    .dispatcher
+                    .execute_command(self.run.id(), &command)
+                    .await;
+                self.tool_calls_used = self.tool_calls_used.saturating_add(1);
+                self.metrics.record_tool_call(true);
+                self.transition(AgentRunStateV2::Observing)?;
+                self.record_command_outcome(&command, outcome)?;
+                self.trace_runtime(
+                    "command_proposal",
+                    "agent.command",
+                    "auto_allow",
+                    "executed",
+                    AgentRunStateV2::Observing,
+                );
+                return Ok(None);
+            }
             CommandAuthorization::RequireApproval {
                 risk: _,
                 policy_version,
@@ -769,7 +807,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             command_id,
         })?;
         self.transition(AgentRunStateV2::AwaitingApproval)?;
-        self.save_checkpoint(Some(PendingInterruptRef::Approval { approval_id }), started)?;
+        self.save_checkpoint(Some(PendingInterruptRef::Approval { approval_id }))?;
         self.trace_runtime(
             "command_proposal",
             "agent.command",
@@ -825,8 +863,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         self.transition(AgentRunStateV2::Observing)?;
         self.record_command_outcome(&command, outcome)?;
         self.emit(AgentEvent::RunResumed)?;
-        let started = self.loop_started_at.expect("loop clock initialized");
-        self.drive_loop(started).await
+        self.drive_segment().await
     }
 
     async fn reject_command(
@@ -857,8 +894,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         });
         self.transition(AgentRunStateV2::Reasoning)?;
         self.emit(AgentEvent::RunResumed)?;
-        let started = self.loop_started_at.expect("loop clock initialized");
-        self.drive_loop(started).await
+        self.drive_segment().await
     }
 
     async fn invalidate_command_approval_and_resume(
@@ -888,8 +924,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         });
         self.transition(AgentRunStateV2::Reasoning)?;
         self.emit(AgentEvent::RunResumed)?;
-        let started = self.loop_started_at.expect("loop clock initialized");
-        self.drive_loop(started).await
+        self.drive_segment().await
     }
 
     fn record_command_outcome(
@@ -906,7 +941,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             }
             CommandMutability::ReadIntent => {}
         }
-        let elapsed = self.loop_started_at.map(elapsed_ms).unwrap_or(0);
+        let elapsed = self.current_elapsed_ms();
         if outcome.success {
             self.metrics.maybe_record_first_observation(elapsed);
             self.emit(AgentEvent::CommandCompleted {
@@ -971,15 +1006,30 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         self.finish_cancelled()
     }
 
-    async fn drive_loop(&mut self, started: Instant) -> Result<RunOutcome, AgentControllerError> {
+    async fn drive_segment(&mut self) -> Result<RunOutcome, AgentControllerError> {
+        let segment_started = Instant::now();
+        self.segment_started_at = Some(segment_started);
+        let result = self.drive_loop().await;
+        self.active_elapsed_ms = self
+            .active_elapsed_ms
+            .saturating_add(elapsed_ms(segment_started));
+        self.segment_started_at = None;
+        result
+    }
+
+    async fn drive_loop(&mut self) -> Result<RunOutcome, AgentControllerError> {
         loop {
-            // Yield so Stop can be delivered while Local (sync) reasoners would
+            // Yield so Stop/Pause can be delivered while Local (sync) reasoners would
             // otherwise spin Final→verification→Final without awaiting.
             tokio::task::yield_now().await;
             if self.is_cancelled() {
                 return self.finish_cancelled();
             }
-            if elapsed_ms(started) >= self.budget.time_budget_ms {
+            if self.is_pause_requested() {
+                self.pause()?;
+                return Ok(RunOutcome::Paused);
+            }
+            if self.current_elapsed_ms() >= self.budget.time_budget_ms {
                 return self.fail(AGENT_TIME_BUDGET_EXCEEDED);
             }
             if self.rounds_used >= self.budget.max_reasoner_rounds {
@@ -992,7 +1042,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             self.emit(AgentEvent::ReasoningStarted)?;
             self.rounds_used += 1;
 
-            let (decision, context_tokens) = {
+            let (decide_outcome, context_tokens) = {
                 let now = now_epoch_ms();
                 let context = self.build_context(now);
                 let tokens = context.estimated_tokens;
@@ -1009,13 +1059,28 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                         max_rounds: self.budget.max_reasoner_rounds,
                         tool_calls_used: self.tool_calls_used,
                         max_tool_calls: self.budget.max_tool_calls,
-                        elapsed_ms: elapsed_ms(started),
+                        elapsed_ms: self.current_elapsed_ms(),
                         time_budget_ms: self.budget.time_budget_ms,
                     },
                     verification_required: self.pending_command_verification,
                     context: &context,
                 };
-                (self.reasoner.decide(&input).await, tokens)
+                let mut cancel_rx = self.cancellation.clone();
+                let outcome = tokio::select! {
+                    biased;
+                    _ = async {
+                        while !*cancel_rx.borrow() {
+                            if cancel_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => None,
+                    res = self.reasoner.decide(&input) => Some(res),
+                };
+                (outcome, tokens)
+            };
+            let Some(decision) = decide_outcome else {
+                return self.finish_cancelled();
             };
             self.metrics.record_reasoner_round(context_tokens);
             let decision = match decision {
@@ -1054,6 +1119,10 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             if self.is_cancelled() {
                 return self.finish_cancelled();
             }
+            if self.is_pause_requested() {
+                self.pause()?;
+                return Ok(RunOutcome::Paused);
+            }
 
             self.trace_runtime_decision(&decision);
 
@@ -1083,12 +1152,9 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                                 question: question.clone(),
                             })?;
                             self.transition(AgentRunStateV2::AwaitingUser)?;
-                            self.save_checkpoint(
-                                Some(PendingInterruptRef::UserInput {
-                                    question: question.clone(),
-                                }),
-                                started,
-                            )?;
+                            self.save_checkpoint(Some(PendingInterruptRef::UserInput {
+                                question: question.clone(),
+                            }))?;
                             return Ok(RunOutcome::AwaitingUser { question });
                         }
                         let verification_summary = "A mutating or unknown command requires a successful follow-up verification command before completion.".to_string();
@@ -1108,8 +1174,9 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                     self.emit(AgentEvent::AssistantMessageAdded {
                         content: summary.clone(),
                     })?;
-                    self.metrics.record_resolution(elapsed_ms(started));
-                    self.metrics.maybe_record_diagnosis(elapsed_ms(started));
+                    let elapsed = self.current_elapsed_ms();
+                    self.metrics.record_resolution(elapsed);
+                    self.metrics.maybe_record_diagnosis(elapsed);
                     self.transition(AgentRunStateV2::Completed)?;
                     self.emit(AgentEvent::RunCompleted)?;
                     return Ok(RunOutcome::Completed { summary });
@@ -1119,12 +1186,9 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                         question: question.clone(),
                     })?;
                     self.transition(AgentRunStateV2::AwaitingUser)?;
-                    self.save_checkpoint(
-                        Some(PendingInterruptRef::UserInput {
-                            question: question.clone(),
-                        }),
-                        started,
-                    )?;
+                    self.save_checkpoint(Some(PendingInterruptRef::UserInput {
+                        question: question.clone(),
+                    }))?;
                     return Ok(RunOutcome::AwaitingUser { question });
                 }
                 ValidatedDecision::ToolCalls(calls) => {
@@ -1132,7 +1196,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                     if self.tool_calls_used.saturating_add(requested) > self.budget.max_tool_calls {
                         return self.fail(AGENT_BUDGET_EXCEEDED);
                     }
-                    if let Some(outcome) = self.execute_authorized_calls(calls, started).await? {
+                    if let Some(outcome) = self.execute_authorized_calls(calls).await? {
                         return Ok(outcome);
                     }
                 }
@@ -1140,12 +1204,12 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                     if self.tool_calls_used.saturating_add(1) > self.budget.max_tool_calls {
                         return self.fail(AGENT_BUDGET_EXCEEDED);
                     }
-                    if let Some(outcome) = self.request_command_approval(command, started).await? {
+                    if let Some(outcome) = self.request_command_approval(command).await? {
                         return Ok(outcome);
                     }
                 }
                 ValidatedDecision::ProposeChangeSet(proposal) => {
-                    if let Some(outcome) = self.propose_change_set(proposal, started).await? {
+                    if let Some(outcome) = self.propose_change_set(proposal).await? {
                         return Ok(outcome);
                     }
                 }
@@ -1184,7 +1248,6 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
     async fn propose_change_set(
         &mut self,
         proposal: ValidatedChangeProposal,
-        started: Instant,
     ) -> Result<Option<RunOutcome>, AgentControllerError> {
         if !change_proposal_is_evidence_bound(
             &self.goal,
@@ -1243,12 +1306,9 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         self.approvals.insert(approval.clone())?;
         self.metrics.record_approval_interrupt();
         self.transition(AgentRunStateV2::AwaitingApproval)?;
-        self.save_checkpoint(
-            Some(PendingInterruptRef::Approval {
-                approval_id: approval.id,
-            }),
-            started,
-        )?;
+        self.save_checkpoint(Some(PendingInterruptRef::Approval {
+            approval_id: approval.id,
+        }))?;
         Ok(Some(RunOutcome::AwaitingApproval {
             approval_id: approval.id,
             tool_call_id: proposal.proposal_id,
@@ -1361,8 +1421,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         });
         self.transition(AgentRunStateV2::Reasoning)?;
         self.emit(AgentEvent::RunResumed)?;
-        let started = self.loop_started_at.expect("loop clock initialized");
-        self.drive_loop(started).await
+        self.drive_segment().await
     }
 
     async fn reject_change_set(
@@ -1390,8 +1449,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         });
         self.transition(AgentRunStateV2::Reasoning)?;
         self.emit(AgentEvent::RunResumed)?;
-        let started = self.loop_started_at.expect("loop clock initialized");
-        self.drive_loop(started).await
+        self.drive_segment().await
     }
 
     async fn invalidate_change_set_approval(
@@ -1420,8 +1478,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         });
         self.transition(AgentRunStateV2::Reasoning)?;
         self.emit(AgentEvent::RunResumed)?;
-        let started = self.loop_started_at.expect("loop clock initialized");
-        self.drive_loop(started).await
+        self.drive_segment().await
     }
 
     fn record_change_rejection(&mut self, code: &str) -> Result<(), AgentControllerError> {
@@ -1443,7 +1500,6 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
     async fn execute_authorized_calls(
         &mut self,
         calls: Vec<super::decision::PreparedToolCall>,
-        started: Instant,
     ) -> Result<Option<RunOutcome>, AgentControllerError> {
         self.transition(AgentRunStateV2::Acting)?;
         let mut auto_calls = Vec::new();
@@ -1483,7 +1539,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                         AgentRunStateV2::AwaitingApproval,
                     );
                     return self
-                        .interrupt_for_approval(call, risk, policy_version, policy_hash, started)
+                        .interrupt_for_approval(call, risk, policy_version, policy_hash)
                         .await
                         .map(Some);
                 }
@@ -1526,7 +1582,6 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         risk: String,
         policy_version: u64,
         policy_hash: String,
-        started: Instant,
     ) -> Result<RunOutcome, AgentControllerError> {
         self.emit(AgentEvent::ToolApprovalRequired {
             tool_call_id: call.tool_call_id,
@@ -1543,12 +1598,9 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         self.pending_calls.put(call.clone())?;
         self.metrics.record_approval_interrupt();
         self.transition(AgentRunStateV2::AwaitingApproval)?;
-        self.save_checkpoint(
-            Some(PendingInterruptRef::Approval {
-                approval_id: approval.id,
-            }),
-            started,
-        )?;
+        self.save_checkpoint(Some(PendingInterruptRef::Approval {
+            approval_id: approval.id,
+        }))?;
         Ok(RunOutcome::AwaitingApproval {
             approval_id: approval.id,
             tool_call_id: call.tool_call_id,
@@ -1587,8 +1639,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         });
         self.transition(AgentRunStateV2::Reasoning)?;
         self.emit(AgentEvent::RunResumed)?;
-        let started = self.loop_started_at.expect("loop clock initialized");
-        self.drive_loop(started).await
+        self.drive_segment().await
     }
 
     fn record_blocked_call(
@@ -1614,7 +1665,6 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
     fn save_checkpoint(
         &mut self,
         pending_interrupt: Option<PendingInterruptRef>,
-        started: Instant,
     ) -> Result<(), AgentControllerError> {
         let event_cursor = self.run.peek_next_event_seq().saturating_sub(1);
         self.checkpoints.save(AgentCheckpoint {
@@ -1625,7 +1675,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             budget: BudgetCheckpoint {
                 rounds_used: self.rounds_used,
                 tool_calls_used: self.tool_calls_used,
-                elapsed_ms: elapsed_ms(started),
+                elapsed_ms: self.current_elapsed_ms(),
             },
             target_ids: self.target_ids.clone(),
             fact_snapshot: self
@@ -1638,7 +1688,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
     }
 
     fn record_outcome(&mut self, outcome: ToolOutcome) -> Result<(), AgentControllerError> {
-        let elapsed = self.loop_started_at.map(elapsed_ms).unwrap_or(0);
+        let elapsed = self.current_elapsed_ms();
         if outcome.success {
             self.metrics.maybe_record_first_observation(elapsed);
         } else {
@@ -3514,5 +3564,67 @@ mod tests {
             0,
             "successful write must invalidate target facts"
         );
+    }
+
+    #[tokio::test]
+    async fn pause_signal_interrupts_loop_cleanly_and_resume_completes() {
+        let harness = Harness::new();
+        let (pause_tx, pause_rx) = watch::channel(false);
+        let pause_tx_clone = pause_tx.clone();
+        let mut controller = harness
+            .auto_controller(
+                FnReasoner(move |input: &ReasonerInput<'_>| {
+                    if input.round == 1 {
+                        let _ = pause_tx_clone.send(true);
+                    }
+                    Ok(final_answer("Uptime checked."))
+                }),
+                FnDispatcher(|call: &PreparedToolCall| success_outcome(call, "")),
+                RunBudget::default(),
+            )
+            .with_pause(pause_rx);
+        let paused = controller.run_to_interrupt().await.expect("paused outcome");
+        assert_eq!(paused, RunOutcome::Paused);
+        assert_eq!(controller.state(), AgentRunStateV2::Paused);
+        let _ = pause_tx.send(false);
+        let completed = controller.resume().await.expect("resumed outcome");
+        assert!(matches!(completed, RunOutcome::Completed { .. }));
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_in_flight_reasoner_immediately() {
+        struct HangingReasoner;
+        #[async_trait::async_trait]
+        impl Reasoner for HangingReasoner {
+            async fn decide(
+                &self,
+                _input: &ReasonerInput<'_>,
+            ) -> Result<AgentDecision, super::super::reasoner::ReasonerError> {
+                std::future::pending().await
+            }
+        }
+
+        let harness = Harness::new();
+        let cancel_tx = harness.cancel_tx.clone();
+        let mut controller = harness.auto_controller(
+            HangingReasoner,
+            FnDispatcher(|call: &PreparedToolCall| success_outcome(call, "")),
+            RunBudget::default(),
+        );
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            controller.run_to_interrupt(),
+        )
+        .await
+        .expect("cancel must abort hanging reasoner promptly")
+        .expect("cancelled outcome");
+        assert_eq!(outcome, RunOutcome::Cancelled);
+        assert_eq!(controller.state(), AgentRunStateV2::Cancelled);
     }
 }

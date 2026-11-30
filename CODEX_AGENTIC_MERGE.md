@@ -1,3 +1,5 @@
+> **SUPERSEDED / HISTORICAL ARCHIVE**: 本文记录早期 Agentic 文档合并方案，已被下一代统一架构规范 **[`AGENT_ARCHITECTURE.md`](./AGENT_ARCHITECTURE.md)（Agent V3）** 正式取代，仅保留作历史参考。
+
 # Runory Agentic 文档合并与 Codex 开发指南
 
 > 目标：把 Agentic 方案合并进正在开发的 Runory 仓库，同时避免 Codex 因新文档一次性重构整个项目。

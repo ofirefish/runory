@@ -334,6 +334,38 @@ impl BastionSessionBridge {
         let sftp = state.lock().await;
         sftp.as_ref().cloned().ok_or(AppError::SftpNotOpen)
     }
+
+    pub(crate) async fn sftp_channel_or_open(
+        &self,
+        session_id: SessionId,
+    ) -> AppResult<Arc<SftpChannel>> {
+        if let Ok(channel) = self.sftp_channel(session_id).await {
+            return Ok(channel);
+        }
+        let _ = self.sftp_open(session_id).await?;
+        self.sftp_channel(session_id).await
+    }
+
+    pub(crate) async fn exec_cancellable(
+        &self,
+        session_id: SessionId,
+        command: crate::ssh::RemoteCommand,
+        cancellation: tokio::sync::watch::Receiver<bool>,
+    ) -> AppResult<crate::ssh::RemoteExecResult> {
+        let channel = {
+            let sessions = self.sessions.read().await;
+            let session = sessions.get(&session_id).ok_or(AppError::SessionNotFound)?;
+            let BastionConnection::SshInteractive { session: ssh } = &session.connection;
+            if ssh.client.is_closed() {
+                return Err(AppError::ConnectionLost);
+            }
+            ssh.client
+                .channel_open_session()
+                .await
+                .map_err(|_| AppError::ExecFailed)?
+        };
+        crate::ssh::ExecChannel::run_on_channel(channel, command, cancellation).await
+    }
 }
 
 async fn stream_bastion_output(

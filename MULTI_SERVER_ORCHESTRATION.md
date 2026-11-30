@@ -1,3 +1,5 @@
+> **SUPERSEDED / HISTORICAL ARCHIVE**: 本文已被下一代统一架构规范 **[`AGENT_ARCHITECTURE.md`](./AGENT_ARCHITECTURE.md)（Agent V3 / Fleet V3）** 正式取代。本文仅保留作历史演进参考，不再作为当前开发、安全或产品约束。
+
 # Runory Multi-server Orchestration
 
 > Status: Approved product direction; implementation starts with target resolution and exact

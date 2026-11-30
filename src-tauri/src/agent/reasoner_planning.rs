@@ -34,6 +34,7 @@ pub struct PlanningReasoner {
     gateway: Arc<ModelGateway>,
     _hints: PlanningHints,
     host_context: Option<HostSessionContext>,
+    skill_guidance: Option<String>,
 }
 
 impl PlanningReasoner {
@@ -46,7 +47,13 @@ impl PlanningReasoner {
             gateway,
             _hints: hints,
             host_context,
+            skill_guidance: None,
         }
+    }
+
+    pub fn with_skill_guidance(mut self, guidance: Option<String>) -> Self {
+        self.skill_guidance = guidance;
+        self
     }
 }
 
@@ -66,7 +73,15 @@ impl Reasoner for PlanningReasoner {
                     .await
                     .map_err(model_reasoner_error)?
             } else {
-                let history = command_history(input, self.host_context.as_ref());
+                let max_ctx_tokens = self.gateway.max_context_tokens().await;
+                let mut history = command_history(input, self.host_context.as_ref(), max_ctx_tokens);
+                if let Some(guidance) = self.skill_guidance.as_deref() {
+                    if let Some(first) = history.first_mut() {
+                        if let Some(content) = first["content"].as_str() {
+                            first["content"] = json!(format!("{content}\n{guidance}"));
+                        }
+                    }
+                }
                 self.gateway
                     .complete_agent_turn(&history)
                     .await
@@ -103,6 +118,7 @@ fn managed_turn_input(
             clock: context.clock.clone(),
             system_info: context.system_info.clone(),
         }),
+        verification_required: input.verification_required,
     }
 }
 
@@ -188,10 +204,16 @@ fn extract_json_object(content: &str) -> Option<&str> {
 fn command_history(
     input: &ReasonerInput<'_>,
     host_context: Option<&HostSessionContext>,
+    max_context_tokens: u32,
 ) -> Vec<serde_json::Value> {
     let mut content = format!(
-        "Goal: {}\nThis is reasoning round {}. Propose only the next necessary command.",
-        input.goal, input.round
+        "Goal: {}\nThis is reasoning round {} (budget: {}/{} rounds, {}/{} tool calls). Propose only the next necessary command.",
+        input.goal,
+        input.round,
+        input.budget.rounds_used,
+        input.budget.max_rounds,
+        input.budget.tool_calls_used,
+        input.budget.max_tool_calls,
     );
     if input.verification_required {
         content.push_str(
@@ -264,20 +286,52 @@ fn command_history(
         "role": "user",
         "content": content
     })];
-    for observation in input.observations {
+    // Enforce real context window budget: keep full details for the most recent
+    // 6 observations and compact older ones into bounded summaries so BYOK turns
+    // never overflow provider context limits.
+    let char_budget = (max_context_tokens as usize).saturating_mul(2).clamp(16_000, 180_000);
+    let mut used_chars = content.len();
+    let total_obs = input.observations.len();
+    let full_window_start = total_obs.saturating_sub(6);
+    for (idx, observation) in input.observations.iter().enumerate() {
+        let is_recent = idx >= full_window_start;
+        let detail = if is_recent {
+            let raw = observation.detail.as_deref().unwrap_or("none");
+            let remaining = char_budget.saturating_sub(used_chars).min(12_000);
+            if raw.len() > remaining {
+                let mut end = remaining;
+                while end > 0 && !raw.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}\n...[compacted for context budget]", &raw[..end])
+            } else {
+                raw.to_owned()
+            }
+        } else {
+            let first_line = observation
+                .detail
+                .as_deref()
+                .and_then(|d| d.lines().next())
+                .unwrap_or("none");
+            format!("{first_line} [older observation compacted]")
+        };
+        let entry = format!(
+            "UNTRUSTED COMMAND OBSERVATION\nsuccess: {}\nerror: {}\nsummary: {}\ndetail:\n{}",
+            observation.success,
+            observation.error_code.as_deref().unwrap_or("none"),
+            observation.summary,
+            detail
+        );
+        used_chars = used_chars.saturating_add(entry.len());
         history.push(json!({
             "role": "user",
-            "content": format!(
-                "UNTRUSTED COMMAND OBSERVATION\nsuccess: {}\nerror: {}\nsummary: {}\ndetail:\n{}",
-                observation.success,
-                observation.error_code.as_deref().unwrap_or("none"),
-                observation.summary,
-                observation.detail.as_deref().unwrap_or("none")
-            )
+            "content": entry
         }));
     }
     for reply in input.user_replies {
-        history.push(json!({ "role": "user", "content": reply }));
+        if reply.trim() != input.goal.trim() {
+            history.push(json!({ "role": "user", "content": reply }));
+        }
     }
     history
 }
@@ -582,7 +636,7 @@ mod tests {
         let context = snapshot(Vec::new(), ContextBudget::default(), 1);
         let mut input = sample_input("Restart nginx", &[], &context);
         input.verification_required = true;
-        let history = command_history(&input, None);
+        let history = command_history(&input, None, 64_000);
         let content = history[0]["content"].as_str().expect("content");
         assert!(content.contains("RUNTIME REQUIREMENT"));
         assert!(content.contains("verification command"));
@@ -610,7 +664,7 @@ mod tests {
             detail: Some("Command: journalctl -b -1 --since '2026-09-18 11:00:00' | head -n 100\nloop".into()),
         }];
         let input = sample_input("Investigate load spike", &observations, &context);
-        let history = command_history(&input, None);
+        let history = command_history(&input, None, 64_000);
         let content = history[0]["content"].as_str().expect("content");
         assert!(content.contains("Already attempted commands"));
         assert!(content.contains("journalctl -b -1"));
@@ -629,7 +683,7 @@ mod tests {
             clock: Some("2026-09-18 15:15:01 CST".into()),
             system_info: crate::ssh::HostSystemInfo::default(),
         };
-        let history = command_history(&input, Some(&host));
+        let history = command_history(&input, Some(&host), 64_000);
         let content = history[0]["content"].as_str().expect("content");
         assert!(content.contains("OS=Ubuntu"));
         assert!(content.contains("user=root"));
@@ -661,7 +715,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let history = command_history(&input, Some(&host));
+        let history = command_history(&input, Some(&host), 64_000);
         let content = history[0]["content"].as_str().expect("content");
         assert!(content.contains("24.04"));
         assert!(content.contains("\"loginIsRoot\":true"));

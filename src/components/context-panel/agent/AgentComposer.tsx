@@ -21,13 +21,15 @@ export type AgentComposerSubmitOptions = {
  * newline. The mention picker only inserts user-facing names. Exact profile
  * and session authorization remains a Rust preflight concern.
  */
-export function AgentComposer({ onSubmit, onCancel, disabled, running = false, placeholder, mentionOptions = [] }: {
+export function AgentComposer({ onSubmit, onCancel, disabled, running = false, placeholder, mentionOptions = [], prefillPrompt, onPrefillConsumed }: {
   onSubmit: (text: string, options: AgentComposerSubmitOptions) => void;
   onCancel?: () => void;
   disabled?: boolean;
   running?: boolean;
   placeholder?: string;
   mentionOptions?: AgentComposerMentionOption[];
+  prefillPrompt?: string | null;
+  onPrefillConsumed?: () => void;
 }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState("");
@@ -49,6 +51,18 @@ export function AgentComposer({ onSubmit, onCancel, disabled, running = false, p
     if (!disabled) ref.current?.focus();
   }, [disabled]);
 
+  useEffect(() => {
+    if (!prefillPrompt) return;
+    setDraft(prefillPrompt);
+    onPrefillConsumed?.();
+    window.requestAnimationFrame(() => {
+      if (ref.current) {
+        resize(ref.current);
+        ref.current.focus();
+      }
+    });
+  }, [onPrefillConsumed, prefillPrompt]);
+
   const send = () => {
     const text = draft.trim();
     if (!text || disabled || running) return;
@@ -56,6 +70,11 @@ export function AgentComposer({ onSubmit, onCancel, disabled, running = false, p
     setDraft("");
   };
   const onKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // Guard CJK / IME composition so pressing Enter to confirm pinyin never
+    // prematurely submits the message.
+    if (event.nativeEvent.isComposing || event.keyCode === 229) {
+      return;
+    }
     if (suggestions.length > 0 && event.key === "ArrowDown") {
       event.preventDefault();
       setActiveOption((current) => (current + 1) % suggestions.length);

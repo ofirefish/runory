@@ -1,3 +1,5 @@
+> **SUPERSEDED / HISTORICAL ARCHIVE**: 本文（含旧 AR2 迁移指南与 2026-09-02 PTY 单命令提案补丁）已被下一代统一架构规范 **[`AGENT_ARCHITECTURE.md`](./AGENT_ARCHITECTURE.md)（Agent V3）** 与 **[`ROADMAP.md`](./ROADMAP.md)（V3-M0–M5）** 正式取代，仅保留作历史参考。
+
 # Codex Development Guide — Runory Agent Runtime V2
 
 > Purpose: execute the Runtime V2 migration in small, reviewable stages without destabilizing SSH, Typed Tools, Policy, ChangeSet or Phase 10K context infrastructure.

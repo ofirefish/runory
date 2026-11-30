@@ -203,38 +203,7 @@ fn estimate_tokens(bytes: usize) -> u32 {
 }
 
 pub(crate) fn redact_secrets(input: &str) -> (String, bool) {
-    let mut changed = false;
-    let mut output = Vec::new();
-    for line in input.lines() {
-        let upper = line.to_ascii_uppercase();
-        let sensitive = [
-            "PASSWORD",
-            "PASSWD",
-            "SECRET",
-            "TOKEN",
-            "API_KEY",
-            "PRIVATE_KEY",
-            "AUTHORIZATION",
-            "BEARER ",
-            "COOKIE",
-            "DATABASE_URL",
-        ]
-        .iter()
-        .any(|marker| upper.contains(marker));
-        if sensitive {
-            changed = true;
-            let key = line
-                .split(['=', ':'])
-                .next()
-                .filter(|value| value.len() <= 64)
-                .unwrap_or("SENSITIVE_VALUE")
-                .trim();
-            output.push(format!("{key}=[REDACTED]"));
-        } else {
-            output.push(line.to_owned());
-        }
-    }
-    (output.join("\n"), changed)
+    crate::agent::redaction::redact_text(input)
 }
 
 #[cfg(test)]
@@ -246,9 +215,9 @@ mod tests {
         let input = "check nginx\nAuthorization: Bearer abc\nDATABASE_URL=postgres://u:p@host/db";
         let (output, changed) = redact_secrets(input);
         assert!(changed);
-        assert!(output.contains("Authorization=[REDACTED]"));
+        assert!(output.contains("[REDACTED]"));
         assert!(!output.contains("abc"));
-        assert!(!output.contains("postgres://"));
+        assert!(!output.contains(":p@"));
     }
 
     #[test]

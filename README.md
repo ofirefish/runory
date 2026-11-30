@@ -2,9 +2,9 @@
 
 **Run your infrastructure from anywhere.**
 
-Runory 是一款 Local-first、跨平台的 SSH 与服务器运维客户端。当前已在稳定 SSH Core 与共享 `ServerSession` 底座上实现 Files、服务器运维、部署、移动端产品外壳、本地 AI Terminal、有限类型化 AI Plan、可选 Cloud Foundation，以及 Phase 10A–10G Agentic Infrastructure Workspace Foundation / Production Hardening。
+Runory 是一款 Local-first、跨平台的 SSH 与服务器运维客户端。当前已在稳定 SSH Core（直连、单跳跳板机、堡垒机、本地 TCP 隧道）与共享传输底座上实现 Files / SFTP、Dashboard、Operations、Deployment、移动端产品外壳与可选 Cloud Foundation。
 
-长期路线不是“给 Terminal 加聊天框”，而是把系统、文件、服务、Nginx、Docker 等能力抽象成安全的 Typed Tools，通过 Skills、MCP、ChangeSet、Approval、Verification、Rollback 和 Audit 实现可审查的服务器诊断与修复。当前实现状态与长期目标必须严格区分。
+Agent 架构已正式演进为 **Agent V3（通用“只读自治 + 变更受控”服务器运维 Agent）**，详见唯一权威规范 [`AGENT_ARCHITECTURE.md`](./AGENT_ARCHITECTURE.md)：通过统一 `SessionTransport`、5 个通用原子原语（`exec.run` / `fs.*` / `artifact.inspect` / `privilege.elevate` / `verify.wait`）、真实 Shell AST Fail-Closed 风险分级、有序变更计划（Diff/快照/验证/回滚）、Skills 领域 Playbook、MCP 外部工具与 Fleet V3 多机协同，泛化承接入侵取证堵漏、挖矿清除、性能排障、配置加固与部署变更等全场景运维需求。交互式终端原始流与 Agent 会话正文/输出/Artifact 均采用易失生命周期，关闭/新建/退出即直接清理，本地仅持久化非秘密配置与 content-free 合规审计元数据。
 
 ## 目标平台
 
@@ -44,11 +44,10 @@ Runory 是一款 Local-first、跨平台的 SSH 与服务器运维客户端。�
 - Agentless Dashboard、Docker / PM2 / Nginx 与日志运维
 - Git 部署、环境变量、SSL、备份、Cron 与部署历史
 - Android / iOS 自适应 UI、移动私钥导入、隐私遮罩与生物识别解锁
-- AI Terminal：命令解释、受限生成、输出诊断、修复建议、风险标记与用户确认
-- 有限类型化 AI Plan：用户选择工具与活动会话，逐项审批、一次性执行并写入本地审计
+- Agent V3（通用“只读自治 + 变更受控”服务器运维 Agent，按 `ROADMAP.md` V3-M0–M5 分阶段落地）
 - 可选 Supabase 邮箱登录、Organization/RLS、Rust 端到端加密同步、团队治理与审计（默认保持 Local-only）
 
-AI Terminal 与 Phase 8 有限 AI Plan 继续独立保留。Agent Runtime V2 对话主链采用单条 Linux Command Proposal：每条命令原样展示并经用户审批，由 Rust 将命令和 Enter 写入绑定 ServerSession 的可见交互式 Terminal；原始流只显示在 xterm，Rust 内部有界、脱敏的副本作为 Observation 回到下一轮，命令卡只接收最多 8 KiB 的脱敏结果预览，随后显示独立分析结论。不向 React 暴露 Shell/Tool 执行 API。Phase 10 Agentic Foundation 的 Typed Tool 继续服务 Incident、Operations Pack、ChangeSet Preconditions、Verification、Rollback、只读 MCP 与多服务器 Drift，不再作为 V2 覆盖所有 Linux 能力的对话 Tool catalog。Cloud Sync 当前同步不含凭据的 Profile/Group 清单，支持加密 tombstone、预览式安全合并、逐项冲突决策、成员角色、Access Policy 和 Audit 分页。Managed AI、Marketplace、Signed Skill Package、Trusted Automation、Editor、Drag & Drop 与 Port Forwarding 仍不在当前实现范围。
+Agent 架构演进状态：仓库中现存的旧版多轨 Agent 实现（历史 Phase 7/8 本地规则与固定计划、Phase 10 静态 Operations Pack、Runtime V2 单条 PTY 命令循环）已进入退役冻结期，新的统一实现按 [`ROADMAP.md`](./ROADMAP.md) 的 `V3-M0`–`V3-M5` 里程碑逐步落地（权威规范见 [`AGENT_ARCHITECTURE.md`](./AGENT_ARCHITECTURE.md)）。Cloud Sync 当前同步不含凭据的 Profile/Group 清单，支持加密 tombstone、预览式安全合并、逐项冲突决策、成员角色、Access Policy 和 Audit 分页。
 
 Supabase 生产部署、SMTP 配置、远端发布门禁、schema v2 无秘密 JSON 证据与 Production 部署前/后两阶段门禁见 [`docs/CLOUD_DEPLOYMENT.md`](docs/CLOUD_DEPLOYMENT.md)。
 
@@ -159,7 +158,7 @@ runory/
 ├── docs/
 │   └── assets/brand/
 ├── supabase/
-├── AGENTIC.md
+├── AGENT_ARCHITECTURE.md
 ├── AGENTS.md
 ├── ARCHITECTURE.md
 ├── BRAND.md
@@ -185,17 +184,21 @@ runory/
 
 ## 文档
 
-- [PRD.md](./PRD.md)
-- [ARCHITECTURE.md](./ARCHITECTURE.md)
-- [DESIGN.md](./DESIGN.md)
-- [SECURITY.md](./SECURITY.md)
-- [AGENTS.md](./AGENTS.md)
+### 现行权威基线
+- [AGENT_ARCHITECTURE.md](./AGENT_ARCHITECTURE.md)（Agent V3 唯一权威架构规范）
+- [AGENTS.md](./AGENTS.md)（仓库开发强约束）
+- [SECURITY.md](./SECURITY.md)（安全架构与边界）
+- [ARCHITECTURE.md](./ARCHITECTURE.md)（总体系统架构）
+- [ROADMAP.md](./ROADMAP.md)（研发阶段与 Agent V3 里程碑）
+- [DESIGN.md](./DESIGN.md) / [BRAND.md](./BRAND.md)
+- [PRD.md](./PRD.md)（v0.1 历史产品基线）
+
+### 历史归档（已由 `AGENT_ARCHITECTURE.md` 取代）
 - [AGENT_RUNTIME_V2.md](./AGENT_RUNTIME_V2.md)
+- [AGENTIC.md](./AGENTIC.md)
+- [MULTI_SERVER_ORCHESTRATION.md](./MULTI_SERVER_ORCHESTRATION.md)
 - [CODEX_AGENT_RUNTIME_V2.md](./CODEX_AGENT_RUNTIME_V2.md)
-- [ROADMAP.md](./ROADMAP.md)
-- [AGENTIC.md](./AGENTIC.md)（future architecture）
 - [CODEX_AGENTIC_MERGE.md](./CODEX_AGENTIC_MERGE.md)
-- [BRAND.md](./BRAND.md)
 
 ## 品牌与 UI 基线
 

@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tauri::{ipc::Channel, AppHandle, State};
+use tauri::{ipc::Channel, AppHandle, Manager, State};
 use uuid::Uuid;
 
+use crate::agent::audit::{AgentAuditRecord, AgentAuditService};
+use crate::agent::transport::{SessionTransport, UnifiedSessionTransport};
 use crate::agent::{
     validate_fleet_target_sessions, validate_fleet_target_shape, AgentEvent, AgentEventEnvelope,
     AgentRun, AgentRuntimeV2Service, FleetApprovalV2, FleetChangeSetDraftRequest,
@@ -12,6 +14,8 @@ use crate::agent::{
     HostSessionContext,
 };
 use crate::agentic::{ChangeSetService, FleetExecutionService, ModelGateway, MultiChangeSet};
+use crate::cloud::{CloudPolicyAction, CloudPolicyService};
+use crate::connection::BastionSessionBridge;
 use crate::domain::{AppResult, SessionId};
 use crate::policy::AgentPolicyService;
 use crate::profiles::ProfileService;
@@ -409,7 +413,14 @@ pub async fn agent_v2_fleet_plan_start(
     gateway: State<'_, Arc<ModelGateway>>,
     sessions: State<'_, ServerSessionManager>,
     policies: State<'_, AgentPolicyService>,
+    cloud_policy: State<'_, CloudPolicyService>,
 ) -> AppResult<Vec<Uuid>> {
+    let run = runtime.fleet_run(request.fleet_run_id)?;
+    for target in &run.targets {
+        cloud_policy
+            .authorize(target.profile_id, CloudPolicyAction::AiExecute)
+            .await?;
+    }
     runtime
         .start_fleet_children(
             app,
@@ -507,19 +518,34 @@ pub async fn agent_v2_run_start(
     runtime: State<'_, AgentRuntimeV2Service>,
     gateway: State<'_, Arc<ModelGateway>>,
     sessions: State<'_, ServerSessionManager>,
+    bastion: State<'_, BastionSessionBridge>,
     profiles: State<'_, ProfileService>,
+    cloud_policy: State<'_, CloudPolicyService>,
 ) -> AppResult<AgentV2StartResponse> {
-    let server_id = sessions.profile_id(request.session_id).await?;
+    let transport = UnifiedSessionTransport::new(&sessions, Some(&bastion));
+    let server_id = transport.profile_id(request.session_id).await?;
+    cloud_policy
+        .authorize(server_id, CloudPolicyAction::AiExecute)
+        .await?;
     let profile = profiles.get(server_id).await?;
-    let directory = sessions
-        .current_terminal_directory(request.session_id, &profile.username)
-        .await?
-        .unwrap_or_else(|| "unknown".into());
+    let is_bastion = !sessions.has(request.session_id).await;
+    let directory = if is_bastion {
+        "unknown".into()
+    } else {
+        sessions
+            .current_terminal_directory(request.session_id, &profile.username)
+            .await?
+            .unwrap_or_else(|| "unknown".into())
+    };
     let os = profile
         .os_distribution
         .map(|value| value.display_label().to_owned())
         .unwrap_or_else(|| "Linux".into());
-    let probe = sessions.host_agent_probe(request.session_id).await;
+    let probe = if is_bastion {
+        Default::default()
+    } else {
+        sessions.host_agent_probe(request.session_id).await
+    };
     let host_context = HostSessionContext {
         os: os.clone(),
         user: profile.username.clone(),
@@ -550,22 +576,48 @@ pub async fn agent_v2_run_start(
 #[tauri::command]
 pub async fn agent_v2_run_subscribe(
     request: AgentV2SubscribeRequest,
+    app: AppHandle,
     on_event: Channel<AgentEventEnvelope>,
     runtime: State<'_, AgentRuntimeV2Service>,
 ) -> AppResult<()> {
+    // Subscribe BEFORE reading persisted history so events emitted between
+    // events_after() and live forwarding are never missed.
+    let mut receiver = runtime.subscribe();
+    let mut last_sent_seq = request.after_seq;
     for envelope in runtime.events_after(request.run_id, request.after_seq)? {
+        last_sent_seq = last_sent_seq.max(envelope.seq);
         on_event
             .send(envelope)
             .map_err(|_| crate::domain::AppError::InvalidOperation)?;
     }
-    let mut receiver = runtime.subscribe();
+    let run_id = request.run_id;
     tauri::async_runtime::spawn(async move {
-        while let Ok(envelope) = receiver.recv().await {
-            if envelope.run_id != request.run_id {
-                continue;
-            }
-            if on_event.send(envelope).is_err() {
-                break;
+        loop {
+            match receiver.recv().await {
+                Ok(envelope) => {
+                    if envelope.run_id != run_id || envelope.seq <= last_sent_seq {
+                        continue;
+                    }
+                    last_sent_seq = envelope.seq;
+                    if on_event.send(envelope).is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let service = app.state::<AgentRuntimeV2Service>();
+                    if let Ok(missed) = service.events_after(run_id, last_sent_seq) {
+                        for envelope in missed {
+                            if envelope.seq <= last_sent_seq {
+                                continue;
+                            }
+                            last_sent_seq = envelope.seq;
+                            if on_event.send(envelope).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -705,8 +757,14 @@ pub async fn agent_v2_bind_resumable_run(
     session_id: SessionId,
     runtime: State<'_, AgentRuntimeV2Service>,
     sessions: State<'_, ServerSessionManager>,
+    bastion: State<'_, BastionSessionBridge>,
+    cloud_policy: State<'_, CloudPolicyService>,
 ) -> AppResult<()> {
-    let server_id = sessions.profile_id(session_id).await?;
+    let transport = UnifiedSessionTransport::new(&sessions, Some(&bastion));
+    let server_id = transport.profile_id(session_id).await?;
+    cloud_policy
+        .authorize(server_id, CloudPolicyAction::AiExecute)
+        .await?;
     let events = runtime.events_after(run_id, 0)?;
     let goal = events
         .iter()
@@ -716,4 +774,181 @@ pub async fn agent_v2_bind_resumable_run(
         })
         .unwrap_or("");
     runtime.register_resumable(run_id, session_id, server_id, goal)
+}
+
+/// Immediately purges ephemeral conversation, output, remediation plans, and
+/// pending approval rows for a run (on tab close, new conversation, or clear).
+#[tauri::command]
+pub async fn agent_v3_session_purge(
+    run_id: Option<Uuid>,
+    runtime: State<'_, AgentRuntimeV2Service>,
+    plans: State<'_, crate::agent::remediation_plan::RemediationPlanService>,
+) -> AppResult<()> {
+    match run_id {
+        Some(id) => {
+            plans.purge_run(id);
+            runtime.purge_session(id).await
+        }
+        None => {
+            plans.purge_all();
+            runtime.purge_all_ephemeral()
+        }
+    }
+}
+
+/// Lists bounded content-free Agent V3 compliance audit entries.
+#[tauri::command]
+pub async fn agent_v3_audit_list(
+    limit: Option<usize>,
+    audit: State<'_, AgentAuditService>,
+) -> AppResult<Vec<AgentAuditRecord>> {
+    audit.list(limit.unwrap_or(100)).await
+}
+
+/// One-click clear of local Agent V3 compliance audit log.
+#[tauri::command]
+pub async fn agent_v3_audit_clear(audit: State<'_, AgentAuditService>) -> AppResult<()> {
+    audit.clear().await
+}
+
+/// Probes whether a connected SSH/Bastion session is root, has passwordless
+/// sudo, requires a sudo password, or lacks sudo.
+#[tauri::command]
+pub async fn agent_v3_elevation_probe(
+    session_id: SessionId,
+    sessions: State<'_, ServerSessionManager>,
+    bastion: State<'_, BastionSessionBridge>,
+) -> AppResult<crate::agent::elevation::ElevationProbeResult> {
+    let transport = UnifiedSessionTransport::new(&sessions, Some(&bastion));
+    let target_id = transport.profile_id(session_id).await?;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    crate::agent::elevation::probe_elevation(&transport, session_id, target_id, rx).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentV3TogglePlanStepRequest {
+    pub plan_id: Uuid,
+    pub step_id: Uuid,
+    pub selected: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentV3ApprovePlanRequest {
+    pub plan_id: Uuid,
+    pub version: u64,
+    pub plan_hash: String,
+    pub mode: crate::agent::remediation_plan::PlanApprovalMode,
+    /// Optional transient sudo password for steps requiring elevation.
+    /// Zeroized immediately after execution; never logged or persisted.
+    pub sudo_password: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentV3RejectPlanRequest {
+    pub plan_id: Uuid,
+    pub feedback: Option<String>,
+}
+
+#[tauri::command]
+pub async fn agent_v3_remediation_plan_get(
+    plan_id: Uuid,
+    plans: State<'_, crate::agent::remediation_plan::RemediationPlanService>,
+) -> AppResult<crate::agent::remediation_plan::RemediationPlan> {
+    plans.get(plan_id)
+}
+
+#[tauri::command]
+pub async fn agent_v3_remediation_plan_list(
+    run_id: Uuid,
+    plans: State<'_, crate::agent::remediation_plan::RemediationPlanService>,
+) -> AppResult<Vec<crate::agent::remediation_plan::RemediationPlan>> {
+    plans.list_for_run(run_id)
+}
+
+#[tauri::command]
+pub async fn agent_v3_remediation_plan_toggle_step(
+    request: AgentV3TogglePlanStepRequest,
+    plans: State<'_, crate::agent::remediation_plan::RemediationPlanService>,
+) -> AppResult<crate::agent::remediation_plan::RemediationPlan> {
+    plans.toggle_optional_step(request.plan_id, request.step_id, request.selected)
+}
+
+#[tauri::command]
+pub async fn agent_v3_remediation_plan_approve(
+    request: AgentV3ApprovePlanRequest,
+    app: AppHandle,
+    plans: State<'_, crate::agent::remediation_plan::RemediationPlanService>,
+    sessions: State<'_, ServerSessionManager>,
+    bastion: State<'_, BastionSessionBridge>,
+    cloud_policy: State<'_, CloudPolicyService>,
+    audit: State<'_, AgentAuditService>,
+) -> AppResult<crate::agent::remediation_plan::RemediationPlan> {
+    let plan = plans.get(request.plan_id)?;
+    cloud_policy
+        .authorize(plan.target_id, CloudPolicyAction::AiExecute)
+        .await?;
+    let transport = UnifiedSessionTransport::new(&sessions, Some(&bastion));
+    let artifacts = crate::agent::artifact::InMemoryArtifactStore::default();
+    let policy_matcher = crate::agent::session_dispatch::SessionPolicyMatcher::new(app);
+    let transient_pw = request
+        .sudo_password
+        .filter(|pw| !pw.is_empty())
+        .map(zeroize::Zeroizing::new);
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    plans
+        .execute_plan(
+            request.plan_id,
+            request.version,
+            &request.plan_hash,
+            request.mode,
+            &transport,
+            &artifacts,
+            &policy_matcher,
+            Some(&audit),
+            transient_pw,
+            rx,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn agent_v3_remediation_plan_reject(
+    request: AgentV3RejectPlanRequest,
+    plans: State<'_, crate::agent::remediation_plan::RemediationPlanService>,
+    audit: State<'_, AgentAuditService>,
+) -> AppResult<crate::agent::remediation_plan::RemediationPlan> {
+    plans
+        .reject_with_feedback(request.plan_id, request.feedback, Some(&audit))
+        .await
+}
+
+#[tauri::command]
+pub async fn agent_v3_fleet_pending_approvals(
+    fleet_run_id: Uuid,
+    runtime: State<'_, AgentRuntimeV2Service>,
+) -> AppResult<Vec<crate::agent::ApprovalRequest>> {
+    runtime.fleet_pending_approvals(fleet_run_id)
+}
+
+#[tauri::command]
+pub async fn agent_v3_remediation_plan_rollback(
+    plan_id: Uuid,
+    plans: State<'_, crate::agent::remediation_plan::RemediationPlanService>,
+    sessions: State<'_, ServerSessionManager>,
+    bastion: State<'_, BastionSessionBridge>,
+    cloud_policy: State<'_, CloudPolicyService>,
+    audit: State<'_, AgentAuditService>,
+) -> AppResult<crate::agent::remediation_plan::PlanRollbackReport> {
+    let plan = plans.get(plan_id)?;
+    cloud_policy
+        .authorize(plan.target_id, CloudPolicyAction::AiExecute)
+        .await?;
+    let transport = UnifiedSessionTransport::new(&sessions, Some(&bastion));
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    plans
+        .rollback_plan(plan_id, &transport, Some(&audit), rx)
+        .await
 }

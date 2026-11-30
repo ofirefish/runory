@@ -1,3 +1,5 @@
+> **SUPERSEDED / HISTORICAL ARCHIVE**: 本文记录早期 Agentic 工作流评审，已被下一代统一架构规范 **[`AGENT_ARCHITECTURE.md`](../AGENT_ARCHITECTURE.md)（Agent V3）** 取代，仅保留作历史参考。
+
 # AI Agent 运维工作流评估与实现
 
 ## 目标

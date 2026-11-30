@@ -20,6 +20,10 @@ pub struct ServerProfile {
     pub last_connected_at: Option<String>,
     #[serde(default)]
     pub os_distribution: Option<OsDistribution>,
+    /// Authoritative server environment tag (`production` | `staging` | `development`)
+    /// used by Rust Policy & Fleet safety gates; never trusted from client booleans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -216,6 +220,7 @@ mod tests {
             updated_at: "now".into(),
             last_connected_at: None,
             os_distribution: None,
+            environment: None,
         };
         let json = serde_json::to_string(&profile).unwrap_or_default();
         assert!(!json.contains("password\":"));

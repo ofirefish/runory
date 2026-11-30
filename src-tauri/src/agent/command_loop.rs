@@ -25,12 +25,27 @@ pub fn is_redundant_command(candidate: &str, prior_commands: &[String]) -> bool 
     })
 }
 
-/// Collect previously attempted commands from observation details/summaries.
+/// Collect previously attempted commands from the current read-only phase.
+/// Resets after any user reply (new turn) or mutating command so post-remediation
+/// verification (e.g. `nginx -t` after patching config, or `df -h` after cleanup)
+/// is never falsely blocked as a loop.
 pub fn prior_commands_from_observations(observations: &[Observation]) -> Vec<String> {
-    observations
-        .iter()
-        .filter_map(extract_attempted_command)
-        .collect()
+    let mut commands = Vec::new();
+    for observation in observations {
+        if observation.summary.starts_with("User replied:") {
+            commands.clear();
+            continue;
+        }
+        if let Some(cmd) = extract_attempted_command(observation) {
+            let class = super::shell_ast::classify_shell_command(&cmd);
+            if class.tier >= super::shell_ast::ShellRiskTier::L2ControlledWrite {
+                commands.clear();
+                continue;
+            }
+            commands.push(cmd);
+        }
+    }
+    commands
 }
 
 pub fn loop_rejection_detail(repeat_count: usize) -> String {
@@ -184,10 +199,15 @@ fn commands_overlap(left: &str, right: &str) -> bool {
     token_jaccard(left, right) >= HIGH_OVERLAP
 }
 
-fn significant_tokens(command: &str) -> Vec<&str> {
+fn significant_tokens(command: &str) -> std::collections::HashSet<&str> {
     command
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.')
-        .filter(|token| token.len() >= MIN_TOKEN_LEN)
+        .filter(|token| {
+            // Preserve short numeric tokens (timestamps `10`/`14`, boot offsets `-1`/`-2`,
+            // ports `80`) so changing time windows or boot indices is never falsely collapsed.
+            let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+            token.len() >= MIN_TOKEN_LEN || has_digit
+        })
         .filter(|token| {
             !matches!(
                 *token,
@@ -215,13 +235,8 @@ fn token_jaccard(left: &str, right: &str) -> f32 {
     if left_tokens.len() < 3 || right_tokens.len() < 3 {
         return 0.0;
     }
-    let mut intersection = 0usize;
-    for token in &left_tokens {
-        if right_tokens.contains(token) {
-            intersection += 1;
-        }
-    }
-    let union = left_tokens.len() + right_tokens.len() - intersection;
+    let intersection = left_tokens.intersection(&right_tokens).count();
+    let union = left_tokens.union(&right_tokens).count();
     if union == 0 {
         0.0
     } else {
@@ -319,5 +334,38 @@ mod tests {
         let prior = vec!["free -m".into()];
         assert!(!is_redundant_command("free -h", &prior));
         assert!(!is_redundant_command("uptime", &prior));
+    }
+
+    #[test]
+    fn mutation_resets_prior_commands_so_post_fix_verification_is_allowed() {
+        let observations = vec![
+            Observation {
+                tool_call_id: None,
+                tool_name: Some("agent.command".into()),
+                success: true,
+                error_code: None,
+                summary: "Command completed".into(),
+                detail: Some("Command: systemctl status nginx\nExit code: 3\nstdout:\ninactive\nstderr:\n".into()),
+            },
+            Observation {
+                tool_call_id: None,
+                tool_name: Some("agent.command".into()),
+                success: true,
+                error_code: None,
+                summary: "Command completed".into(),
+                detail: Some("Command: systemctl restart nginx\nExit code: 0\nstdout:\n\nstderr:\n".into()),
+            },
+        ];
+        let prior = prior_commands_from_observations(&observations);
+        assert!(
+            !is_redundant_command("systemctl status nginx", &prior),
+            "repeating a read-only verification command after a mutating fix must be allowed"
+        );
+    }
+
+    #[test]
+    fn numeric_tokens_distinguish_different_boot_indices_and_ports() {
+        let prior = vec!["ss -tulpn | grep 8080".into()];
+        assert!(!is_redundant_command("ss -tulpn | grep 9090", &prior));
     }
 }

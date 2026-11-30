@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use russh::client;
 use russh::ChannelMsg;
+use tokio::sync::watch;
 
 use crate::domain::{AppError, AppResult};
 use crate::ssh::service::HostKeyHandler;
@@ -112,16 +113,47 @@ pub(crate) struct RemoteExecResult {
 pub(crate) struct ExecChannel;
 
 impl ExecChannel {
+    #[allow(dead_code)]
     pub(crate) async fn run(
         client: Arc<client::Handle<HostKeyHandler>>,
         command: RemoteCommand,
     ) -> AppResult<RemoteExecResult> {
+        let (_tx, rx) = watch::channel(false);
+        Self::run_cancellable(client, command, rx).await
+    }
+
+    /// Runs a command on an isolated SSH ExecChannel over any russh client
+    /// handler (Direct, JumpHost, or Bastion), returning exact exit_code and
+    /// separated stdout/stderr with active cancellation and channel teardown.
+    pub(crate) async fn run_cancellable<H: client::Handler + 'static>(
+        client: Arc<client::Handle<H>>,
+        command: RemoteCommand,
+        cancellation: watch::Receiver<bool>,
+    ) -> AppResult<RemoteExecResult> {
+        if *cancellation.borrow() {
+            return Err(AppError::TransferCancelled);
+        }
+        if client.is_closed() {
+            return Err(AppError::ConnectionLost);
+        }
+        let channel = client
+            .channel_open_session()
+            .await
+            .map_err(|_| AppError::ExecFailed)?;
+        Self::run_on_channel(channel, command, cancellation).await
+    }
+
+    pub(crate) async fn run_on_channel(
+        mut channel: russh::Channel<russh::client::Msg>,
+        command: RemoteCommand,
+        mut cancellation: watch::Receiver<bool>,
+    ) -> AppResult<RemoteExecResult> {
+        if *cancellation.borrow() {
+            let _ = channel.close().await;
+            return Err(AppError::TransferCancelled);
+        }
         let rendered = command.render()?;
         tokio::time::timeout(command.timeout, async move {
-            let mut channel = client
-                .channel_open_session()
-                .await
-                .map_err(|_| AppError::ExecFailed)?;
             channel
                 .exec(true, rendered)
                 .await
@@ -137,7 +169,21 @@ impl ExecChannel {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut exit_code = None;
-            while let Some(message) = channel.wait().await {
+            loop {
+                let message = tokio::select! {
+                    msg = channel.wait() => msg,
+                    changed = cancellation.changed() => {
+                        let _ = changed;
+                        if *cancellation.borrow() {
+                            let _ = channel.close().await;
+                            return Err(AppError::TransferCancelled);
+                        }
+                        continue;
+                    }
+                };
+                let Some(message) = message else {
+                    break;
+                };
                 match message {
                     ChannelMsg::Data { data } => {
                         append_bounded(&mut stdout, &data, command.output_limit)?;

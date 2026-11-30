@@ -233,6 +233,10 @@ pub fn run() {
             );
             app.manage(AgentRuntimeService::default());
             app.manage(AgentRuntimeV2Service::open(&data_directory)?);
+            app.manage(agent::audit::AgentAuditService::at_path(
+                data_directory.join("agent-v3-audit.json"),
+            ));
+            app.manage(agent::remediation_plan::RemediationPlanService::default());
             app.manage(ObservationCache::default());
             let agent_policy_for_plugins = agent_policy.clone();
             app.manage(agent_policy);
@@ -389,6 +393,17 @@ pub fn run() {
             commands::agent_v2::agent_v2_history_list,
             commands::agent_v2::agent_v2_history_get,
             commands::agent_v2::agent_v2_bind_resumable_run,
+            commands::agent_v2::agent_v3_session_purge,
+            commands::agent_v2::agent_v3_audit_list,
+            commands::agent_v2::agent_v3_audit_clear,
+            commands::agent_v2::agent_v3_elevation_probe,
+            commands::agent_v2::agent_v3_remediation_plan_get,
+            commands::agent_v2::agent_v3_remediation_plan_list,
+            commands::agent_v2::agent_v3_remediation_plan_toggle_step,
+            commands::agent_v2::agent_v3_remediation_plan_approve,
+            commands::agent_v2::agent_v3_remediation_plan_reject,
+            commands::agent_v2::agent_v3_remediation_plan_rollback,
+            commands::agent_v2::agent_v3_fleet_pending_approvals,
             commands::agent_v2::agent_v2_fleet_validate_targets,
             commands::agent_v2::agent_v2_fleet_plan_draft,
             commands::agent_v2::agent_v2_fleet_prompt_draft,

@@ -8,9 +8,9 @@
 
 Runory 是 Local-first、跨平台 SSH / Infrastructure Management Client。
 
-Runory 已从 Phase 1 的 SSH Core 演进到多阶段基础设施工作区。当前仓库中已经存在并允许维护的稳定基线包括：SSH Core、SFTP / Files、Dashboard、Typed Operations、Deployment、Mobile Product、有限本地 AI Terminal / 类型化计划执行，以及可选 Cloud Foundation。
+Runory 的稳定基础设施底座包括：SSH Core（Direct / Jump / Bastion）、SFTP / Files、Dashboard、Typed Operations、Deployment、Tunnels、Mobile Product 与可选 Cloud Foundation。这些稳定基础设施能力不得被无故破坏。
 
-这些既有能力不得因为早期 Phase 文档而被删除或大规模重构。完整 Agentic Infrastructure Workspace 仍是 future architecture，详见 `AGENTIC.md`。
+Agent 架构已正式演进为 **Agent V3（通用“只读自治 + 变更受控”服务器运维 Agent）**，唯一权威设计规范见 `AGENT_ARCHITECTURE.md`。旧的多轨 Agent 路径（Phase 7/8 本地规则与固定计划、Phase 10 静态 Operations Pack / V1 Doctor、Runtime V2 单条 PTY 命令循环）在 V3 实施过程中将被彻底清理与替代，不再为了兼容旧路径保留技术债。
 
 目标平台：
 
@@ -22,7 +22,7 @@ iOS
 Android
 ```
 
-Desktop 首发，Mobile 架构必须保持可行。
+Desktop 首发，Mobile 架构与核心 Agent 体验必须保持可行。
 
 ## 2. Mandatory Stack
 
@@ -62,43 +62,19 @@ tracing
 
 ## 3. Scope
 
-Phase 1 的历史基线包括：
+已授权并稳定维护的基础设施底座包括：SSH Core（Direct / Single-hop Jump Host / Bastion / Local TCP Tunnels）、Host Profiles & Groups、Credential Vault、Mandatory Host Key Verification、Interactive PTY、Multi-session Tabs、SFTP / Files、Dashboard、Operations、Deployment、Mobile Product、可选 Cloud Foundation，以及按 `AGENT_ARCHITECTURE.md` 与 `ROADMAP.md` V3-M0–M5 分阶段推进的 **Agent V3**。
 
-- Host Profile
-- Group
-- Search
-- Password Auth
-- Private Key Auth
-- Passphrase
-- Credential Vault
-- Test Connection
-- SSH Connect / Disconnect / Reconnect
-- Host Key Verification
-- Interactive PTY
-- Multi-session / Tabs
-- Theme
-- zh-CN / en-US
-- Desktop Build
-- Android/iOS SSH Spike
-
-当前代码中已经实现的 Phase 2–9 能力可以修复、测试和做小步演进，但现有代码不代表 `AGENTIC.md` 已完成。
-
-未经用户明确要求和对应 Roadmap 边界，不得新增或扩大：
+未经用户明确要求和对应 Roadmap 边界，不得擅自新增：
 
 ```text
-Port Forwarding
-Jump Host
-Proxy
-Billing
+Reverse/SOCKS Proxy
+Nested Jump Chains
 Remote Telemetry
-完整 Agent Runtime
-自主远程修复
-Skills Runtime / Marketplace
-MCP Client / Gateway
+Unattended Autonomous Destructive Repair
 RDP
 ```
 
-不得为了让目录或命名匹配 future 文档而重写稳定 SSH Core、`ServerSessionManager`、SFTP、Typed Operations 或现有 Repository。
+不得为了命名审美而破坏稳定 SSH Core、SFTP、CredentialVault、Host Verification 或既有非 Agent Repository。Agent 相关旧模块在 V3 替代完成后应当彻底清理，避免多轨并存与死代码。
 
 ## 4. Core Architecture
 
@@ -187,14 +163,14 @@ Command 必须 Business-specific。
 
 Request/Response 使用 Command。
 
-Terminal Output 使用 Tauri Channel。
+Terminal Output 与 Agent V3 流式事件分别使用独立的 Tauri Channel（支持显式取消与卸载释放）。
 
-禁止 Terminal Output 通过：
+禁止交互式 Terminal Output 通过：
 - Zustand
 - React State
 - generic event spam
 
-禁止持久化 Terminal Output。
+禁止持久化交互式 Terminal Output；Agent V3 会话正文、命令输出与大输出 Artifact 同样采用易失性会话内生命周期，随会话结束/关闭/新建对话或应用退出直接清理，不持久化落盘。
 
 ## 9. TerminalView
 
@@ -250,13 +226,11 @@ error
 ```text
 HostGroup
 ServerProfile
-ServerSession
-TerminalChannel
+SessionTransport (Direct / JumpHost / Bastion)
+TerminalChannel / ExecChannel / SftpChannel
 ```
 
-不得把 ServerSession 永久建模为一个 Terminal Tab。
-
-当前 SFTP / Exec 依附 ServerSession；未来新增 Channel 继续遵守这一边界。
+不得把远程 Session 永久建模为一个 Terminal Tab，也不得假设所有会话都来自直连 `ServerSessionManager`。Agent V3、SFTP 与 Exec 统一通过 `SessionTransport` 能力抽象工作。
 
 ## 12. Persistence
 
@@ -484,75 +458,57 @@ Feature 完成前：
 
 ## 25. Scope Discipline
 
-架构可以为未来扩展，但当前 PR / Task 只能实现被明确授权的最小范围。`AGENTIC.md` 是 Agent / Tool / Skill / MCP 的详细设计基线，不是一次性开发授权。
+架构可以为未来扩展，但每个 PR / Task 只能实现对应里程碑的清晰范围。`AGENT_ARCHITECTURE.md` 是 Agent V3 的唯一权威架构基线，实施按 `ROADMAP.md` 的 V3-M0 至 V3-M5 分阶段推进。
 
-禁止以“Agentic Foundation”为理由在一个任务中同时实现：
+即使某项能力已写入规范文档，也不得用 Mock Data 或空壳死代码假装已经实现。Agent 能力必须建立在稳定 `SessionTransport`（SSH / Jump / Bastion）、SFTP、Policy 与审计边界之上，并以真实 Docker OpenSSH 靶机验收为准。
 
-```text
-Agent Runtime + Skills + MCP + 自动修复 + Marketplace
-```
+## 26. Agent V3 Hard Rules
 
-即使 Future 功能已经出现在文档或设计稿中，也不得用 Mock Data 假装已经实现。Agentic 能力必须建立在稳定 SSH / SFTP / Domain Service 上，并按 `ROADMAP.md` 分阶段交付。
+详细规范见唯一权威基线 `AGENT_ARCHITECTURE.md` 与 `SECURITY.md`。旧的 `AGENTIC.md`、`AGENT_RUNTIME_V2.md`、`MULTI_SERVER_ORCHESTRATION.md` 已归档，不再作为实现约束。
 
-## 26. Agentic Hard Rules
-
-当前 Phase 7/8 的本地规则分析和有限类型化计划执行继续独立保留。Phase 10A–10J 已建立 Rust Agent Runtime、受控 Native Tool、受审批写 Tool、ChangeSet / Verification / Rollback、Skills、只读 MCP、Multi-server Foundation、Production Hardening、五类 Production Operations Pack、Incident Lifecycle 与 Production Qualification。ChangeSet 和 Incident 只持久化无内容元数据，重启后旧审批失效且绝不自动续跑；MCP 同时支持现代无状态协议与初始化型 Streamable HTTP。仍不存在通用 Tool/MCP/Shell IPC；所有调用必须来自 Rust Runtime 或版本绑定的 ChangeSet。
-
-Phase 10G Fleet 写入默认 Sequential + Pause for Review；Production Parallel All 必须在 Rust 拒绝。Fleet Approval 绑定 exact target IDs 和每个 target ChangeSet version，任何 target/version 变化都必须失效审批。Target execution / verification / rollback 状态独立可追踪，失败后不得自动扩大 target 范围。
-
-Phase 10H Incident Root Cause 必须引用真实 Tool Evidence。Website/Nginx/Docker/Disk/Service Pack 只能编排 Registry 内的 Native Typed Tool；Repair 必须绑定现有单目标 ChangeSet 或 Fleet ChangeSet。Disk Pack 不得生成或执行自动删除动作。
-
-Phase 10I Incident Repository 与 Audit Export 只能包含 content-free lifecycle metadata。恢复记录必须标记 `metadata-only`，进行中的状态转换为 `Interrupted`；Resolved closure 必须已有成功 Verification，且不得因 Handoff、Closure 或 Export 扩大 Tool/Target 权限。
-
-Phase 10J Production Qualification 不新增生产执行能力。Incident metadata migration 必须先通过完整引用校验；损坏记录 fail-closed 且不得覆盖原文件。Fault Lab 只能存在于测试 fixture，不能通过生产 IPC 或 Tool Registry 启用。
-
-Phase 10K Context / Cache / Model / Budget 优化不得改变 Tool Permission、Risk、Approval 或 Target Scope。Observation Cache 只允许 Read Tool，并绑定 Target、Source、Observed-at 与 TTL；Write 后必须失效相关 Target Cache。Verification 与 ChangeSet Precondition 必须绕过 Cache 和 Dedup。审批后前置条件变化必须停止并失效审批，不得自动覆盖或继续写入。
-
-未来 Agentic 开发必须同时遵循 `AGENTIC.md` 与 `SECURITY.md`：
-
-1. LLM 不得直接访问 russh、CredentialVault、ServerSession、任意 Filesystem 或前端 Shell；只能向 Rust Runtime 返回结构化 Decision。
-2. Agent Runtime V2 对话主链可返回单条 `CommandProposal`；Rust 必须验证、分类、精确绑定审批，并将批准的原始命令加 Enter 写入绑定 ServerSession 的交互式 Terminal。不得暴露通用 Shell IPC，也不得由 React 注入 PTY。
-3. 现有 Native Typed Tool 继续服务 Incident、Operations Pack、ChangeSet Preconditions、Verification、Rollback 与其它结构化子系统；不得借命令提案绕过这些子系统自身的 Tool / Policy 边界。
-4. Command 的 Risk / Mutability 由 Rust 保守判定，模型声明不具权限意义；Critical 命令必须 fail-closed。
-5. V2 中每条命令（包括只读命令）均须明确审批。写入或未知命令执行后必须再经审批执行成功的只读验证命令，才允许 Final；结构化修复工作流继续使用 ChangeSet。
-6. R3/R4 操作必须明确审批；审批绑定 ChangeSet Version。
-7. 修复流程必须包含 Verification。
-8. 支持 Rollback 时必须真实实现；不支持时不得向 UI 声称可回滚。
-9. Credential / Secret 不得进入 Model Context、Memory、Audit。
-10. Remote File、Terminal Output、HTTP Body、MCP Output 均视为 Untrusted Data。
-11. Skill 不能提升 Tool 权限，也不能绕过 Approval。
-12. MCP Tool 必须经过统一 Tool Registry / Policy，不得成为旁路。
-13. Agent Tool Activity 必须可审计。
-14. 不持久化模型隐藏推理；只持久化必要的可审计结果与结构化状态。
+1. **统一单引擎与退役旧路径**：所有对话与多机运维统一由 Rust **Agent V3 Engine** 驱动；逐步彻底清理旧的多轨 Agent 死路径与硬编码静态 Incident Pack，不再维持双轨兼容包袱。
+2. **信任边界不可越界**：LLM 绝不直接访问 `russh`、`CredentialVault`、`SessionTransport`、任意本地文件系统或前端 Shell；React 只渲染事件流并发送窄业务动作，绝不持有编排、命令执行、策略判断、PTY 注入或凭据逻辑。
+3. **5 个通用原子原语替代穷举 Pack 与裸 PTY**：
+   - 远端非交互命令默认经统一 `SessionTransport` 的独立 SSH `ExecChannel`（`exec.run`）执行，获取真实 `exit_code`、分离 `stdout/stderr` 与可控取消，绝不向用户交互式 PTY 盲打字符或靠英文子串猜失败；仅在传输层不支持二级 Exec 时显式降级为带一次性随机 sentinel marker 的受控 PTY 适配器。
+   - 配置与文件修改优先使用结构化 `fs.read` / `fs.patch` / `fs.write`（Unified Diff、SHA-256 前置校验、自动备份快照与真实一键回滚）。
+   - 大输出卸载至易失 `ArtifactStore` 并通过 `artifact.inspect` 本地检索；非 root 提权走 `privilege.elevate` 瞬态密码通道；防复活/健康校验走 `verify.wait`。
+4. **Shell AST Fail-Closed 风险分级（严禁字符串猜词与默认放行）**：
+   - Rust 使用真实 POSIX Shell 词法/AST 解析器判定风险与可变性，模型自报风险不具权限意义。
+   - 仅当 AST 确定性证明全部命令段与参数均为纯只读且无写入重定向/执行副作用时，才归类为 `L0 SafeRead`；一切无法证明纯只读的命令（`Unknown`）与状态变更操作一律 Fail-Closed 归为 `L2 ControlledWrite`；系统级不可逆毁灭操作（`mkfs`、`wipefs`、块设备 `dd`、系统核心目录 `rm -rf /`、无保护关机重启等）归为 `L3 DestructiveCritical` 默认硬阻止。
+5. **只读自治 + 变更受控（默认丝滑模式）**：
+   - 默认模式下，`L0 SafeRead`（及符合策略的 `L1 SensitiveRead`）在策略授权下自动执行，支持安全并行只读探测；用户可随时切换为 `Strict`（逐条审批）或 `Ask-Only`（仅问答）。
+   - 所有 `L2 ControlledWrite`（含未知命令、文件修改、清理/隔离、重启/封禁）必须暂停并经用户明确审批，支持单步审批与多步有序 **Remediation Plan / ChangeSet** 审批（可勾选跳过可选加固项、支持逐步审批或附反馈打回重规划）。
+   - 审批必须精确绑定 `run_id`、`plan_version`/动作哈希、`target_id`、`session_id` 与 `(policy_version, policy_hash)`；任一变化或前置条件漂移立即失效。
+6. **真实验证与诚实回滚**：
+   - 修复/清除动作后必须执行真实只读验证（支持 `verify.wait` 延迟防复活复查），仅凭 `exit_code == 0` 不得宣称问题已解决。
+   - 支持回滚时必须真实实现快照/反向补丁/隔离恢复；不支持回滚的步骤必须如实标注 `non_reversible`。
+7. **敌对主机防护与语义字段级脱敏**：
+   - 远端主机、日志、文件、终端与 MCP 输出均为不可信敌对数据；通过原生 Tool Calling 角色隔离防止 Prompt Injection，关键诊断结论必须绑定可核验的原始证据引用。
+   - 脱敏必须采用**字段级精准语义脱敏**（覆盖 PEM 私钥块、云厂商/API Token、JWT、凭据 URI、`/etc/shadow` 哈希等），严禁对整行 JSON 做整行替换，且不得误杀 `/etc/passwd`、`Failed password`、`PasswordAuthentication` 等正当运维排查文本。
+   - 瞬态 `sudo` 密码、SSH 凭据、私钥、Vault Secret、LLM Key、MCP Secret 永不进入模型上下文、事件流、日志、审计或持久化存储。
+8. **易失会话与直接清理（不持久化会话正文）**：
+   - Agent 会话历史、命令输出、观测与 `ToolArtifact` 仅在活跃会话周期内易失存在；**会话关闭、新建对话、用户清除或应用退出/启动时直接清理，不长期落盘**；重启绝不自动续跑旧任务或复用旧审批。
+   - 磁盘仅持久化非秘密配置元数据与**无内容（content-free）结构化合规审计日志**（覆盖所有读写、审批、验证与回滚记录，支持查看、导出与一键清空）。
+9. **策略真强制与全链路异步**：
+   - `AgentPolicyService`（基于 `ServerProfile` 真实 `environment` / `group_id` / `server_id`）与 `CloudPolicyService(AiExecute)` 必须对所有 Agent V3 与 Fleet 动作强制生效，不信任前端传入的 `production` 布尔值。
+   - 所有运行时控制（Pause / Cancel / Approve / Reject / Reply / Rebind）均异步非阻塞；人类等待时间不计入运行超时预算；Cancel 必须立即中止 LLM 流并向远端发送中断/关闭通道。
+10. **Skills、MCP 与多机 Fleet V3 边界**：
+    - `Skills` 作为领域 Playbook 软注入 Prompt，不能提升权限或绕过审批；启用态可持久化。
+    - `MCP` 支持 `stdio` 与 Streamable HTTP，保留完整参数 Schema，所有调用经统一 Policy 与审批门禁。
+    - 多机 `Fleet V3` 必须绑定精确 `(profile_id, session_id, role)`，支持动态多阶段 DAG、跨机结构化 Facts 传递与统一审批收件箱，生产环境强制拒绝 `Parallel All` 且默认 `Sequential + Pause for Review`。
+11. **全平台可用与真靶机门禁**：
+    - Agent UI 必须在 Desktop（含宽屏 Focus Workspace）与 Mobile / 窄屏下完整可用，且支持全工作区一键联动；
+    - 核心运维能力与安全边界必须通过真实 Docker OpenSSH 靶机（含模拟入侵/挖矿/服务故障与安全对抗测试）端到端验证。
 
 ## 27. Task Is Not Done If
 
 - UI 能跑但绕过 Architecture
 - Host Verification 被削弱
-- Secret 写入 Profile JSON
-- Terminal Output 进入 React State
-- UI 有硬编码可见字符串
-- 测试/Lint 不通过
+- Secret 写入 Profile JSON、日志、模型上下文或持久层
+- Terminal Output 进入 React State 或被持久化
+- Agent 会话正文/输出/Artifact 未在关闭或退出时清理
+- Shell 命令分类默认放行或绕过 Policy / CloudPolicy
+- UI 有硬编码可见字符串，或在 Mobile/窄屏下不可访问
+- 测试/Lint 不通过，或用 Mock/空壳代码替代真实能力
 - 新增无必要依赖
 - 没有理由地只支持单桌面平台
-
-## 28. Agent Runtime V2 Hard Rules
-
-详细规范见 `AGENT_RUNTIME_V2.md`。
-
-当旧 Agent orchestration 规则与 Runtime V2 冲突时，V2 的迭代式运行语义优先，但不得削弱 `SECURITY.md`、Tool、Policy、Approval、ChangeSet、Verification 和 Rollback。
-
-1. 对话 Agent 必须采用 `Reason → CommandProposal → Approval → ServerSession Terminal → Observation → Reason` 迭代循环，不得由固定未来命令队列驱动。
-2. Reasoner 每轮最多提议一条非交互式 Linux 命令；命令必须在执行前原样展示，所有命令均由用户 Run / Cancel，不存在 R0/R1 自动执行。
-3. 命令失败、被 Policy 阻止或被用户 Cancel 都是 Observation，不默认等同于 AgentRun Failure；Reasoner 可基于真实结果寻找替代方案。
-4. 审批必须绑定 exact command hash、run、target、session 与 policy snapshot；任一绑定变化都使审批失效。
-5. `AwaitingApproval` / `AwaitingUser` 是可持久化、可恢复的正式 Runtime State。
-6. Approval 后必须 Resume 同一个 `AgentRun`，不得重新创建任务伪装恢复。
-7. React 只渲染 `AgentEvent` 并发送 Run / Cancel 等用户动作，不拥有调度、命令执行、Policy、SSH、PTY 注入或 Resume 逻辑。
-8. 不展示、不持久化模型完整 private chain-of-thought；只展示 concise progress summary、action、evidence 和 execution-relevant decision。
-9. `Continue next step`、固定 `Plan & commands` 队列不得作为 Runtime V2 主交互机制。
-10. Rust 是命令 Risk / Mutability 的唯一权威；Critical 命令必须阻止，写入/未知命令后必须完成新的只读验证命令才能 Final。
-11. Terminal 流必须在 Rust 内有界、脱敏并作为 Untrusted Observation 返回下一轮；原始流只经 Terminal Channel 到 xterm。AgentEvent 仅可携带单次命令最多 8 KiB 的脱敏 `output_preview`，不得携带 stdout/stderr transcript，也不得 `CommandResult → UI → RunCompleted`。
-12. `RunCompleted` 只能由 `AgentDecision::Final` 产生，且不得仍有 Command、Observation processing、Approval、User input、ChangeSet 或 Verification 待处理。
-13. Agent Run / Event / Checkpoint 持久化不得包含 Credential、Private Key、Passphrase、Vault Secret 或模型 private chain-of-thought。
-14. Runtime V2 不要求维护覆盖所有 Linux 能力的 Typed Tool catalog；但迁移不得删除或破坏稳定 SSH、SFTP、Incident、Operations Pack、ChangeSet、Typed Tool 或 Phase 10K Context 能力。

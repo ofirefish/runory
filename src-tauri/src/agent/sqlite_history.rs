@@ -108,7 +108,7 @@ impl SqliteAgentDatabase {
                     truncated = true;
                     break;
                 }
-                let safe_json = redact_secrets(&json).0;
+                let safe_json = crate::agent::redaction::redact_json_str(&json).0;
                 let mut event =
                     serde_json::from_str(&safe_json).map_err(|_| AgentStoreError::StoreCorrupt)?;
                 if let AgentEvent::CommandCompleted { output_preview, .. }

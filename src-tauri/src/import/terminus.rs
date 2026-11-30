@@ -523,6 +523,7 @@ profiles:
             updated_at: "now".into(),
             last_connected_at: None,
             os_distribution: None,
+            environment: None,
         }];
         let yaml = r#"
 profiles:
