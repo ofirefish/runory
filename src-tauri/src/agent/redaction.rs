@@ -327,7 +327,15 @@ fn redact_credential_uris(line: &str) -> Option<String> {
                 }
             }
         }
-        search_from = auth_start + uri_end.max(1);
+        let step = if uri_end > 0 {
+            uri_end
+        } else {
+            tail.chars().next().map_or(0, char::len_utf8)
+        };
+        if step == 0 {
+            break;
+        }
+        search_from = auth_start + step;
     }
 
     changed.then_some(result)
@@ -457,8 +465,10 @@ fn redact_key_value_assignments(line: &str) -> Option<String> {
         let left = result[..sep_idx].trim_end();
         let left_unquoted = left.strip_suffix('"').or_else(|| left.strip_suffix('\'')).unwrap_or(left);
         let key_start = left_unquoted
-            .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         let key = &left_unquoted[key_start..];
 
@@ -624,5 +634,24 @@ mod tests {
         assert!(preview.contains("Failed password"));
         assert!(!preview.contains("topsecret"));
         assert!(!preview.contains("secret_tok_999"));
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_and_cjk_before_colons_equals_and_uris() {
+        let samples = [
+            "错误:1 https://mirrors.tuna.tsinghua.edu.cn/ubuntu xenial InRelease",
+            "16:27:24 up 10 days, 3:45, 1 user, 平均负载: 0.00, 0.01, 0.05",
+            "总用量: 32K\n系统引导: 2026-12-01 08:00",
+            "中文=值\nhttp://\"中文\"\nhttps://",
+            "配置: password=supersecretvalue123",
+        ];
+        for sample in samples {
+            let (out, _) = redact_text(sample);
+            if sample.contains("supersecretvalue123") {
+                assert!(!out.contains("supersecretvalue123"));
+            } else {
+                assert_eq!(out, sample);
+            }
+        }
     }
 }

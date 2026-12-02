@@ -1027,25 +1027,54 @@ impl AgentRuntimeV2Service {
             + 'static,
     {
         tauri::async_runtime::spawn(async move {
-            let service = app.state::<AgentRuntimeV2Service>();
-            let outcome_result = {
+            let inner_app = app.clone();
+            let handle = tauri::async_runtime::spawn(async move {
+                let service = inner_app.state::<AgentRuntimeV2Service>();
                 let mut guard = active.controller.lock().await;
                 if guard.is_none() {
-                    match service.rehydrate(app.clone(), gateway, run_id, &active) {
+                    match service.rehydrate(inner_app.clone(), gateway, run_id, &active) {
                         Ok(controller) => *guard = Some(controller),
-                        Err(error) => {
-                            let _ = Self::handle_spawn_result(&app, run_id, Err(error)).await;
-                            return;
-                        }
+                        Err(error) => return Some(Err(error)),
                     }
                 }
-                let Some(controller) = guard.as_mut() else {
-                    return;
-                };
-                action(controller).await
-            };
-            Self::handle_spawn_result(&app, run_id, outcome_result).await;
+                let controller = guard.as_mut()?;
+                Some(action(controller).await)
+            });
+            Self::await_controller_task(&app, run_id, handle).await;
         });
+    }
+
+    async fn await_controller_task(
+        app: &AppHandle,
+        run_id: Uuid,
+        handle: tauri::async_runtime::JoinHandle<Option<Result<RunOutcome, AgentControllerError>>>,
+    ) {
+        match handle.await {
+            Ok(Some(outcome_result)) => {
+                Self::handle_spawn_result(app, run_id, outcome_result).await;
+            }
+            Ok(None) => {}
+            Err(_join_error) => {
+                tracing::error!(%run_id, "agent controller task aborted unexpectedly");
+                let service = app.state::<AgentRuntimeV2Service>();
+                let parent = service
+                    .active_entry(run_id)
+                    .ok()
+                    .and_then(|entry| entry.fleet_parent);
+                service.emit_spawn_failure(run_id, "AGENT_INTERNAL_ERROR");
+                if let Some(parent) = parent {
+                    let _ = service.record_fleet_child_outcome(
+                        parent.fleet_run_id,
+                        run_id,
+                        FleetChildOutcomeV2::Failed,
+                        Some("AGENT_INTERNAL_ERROR".into()),
+                    );
+                }
+                if let Ok(mut active) = service.active.lock() {
+                    active.remove(&run_id);
+                };
+            }
+        }
     }
 
     async fn handle_spawn_result(
@@ -1074,7 +1103,7 @@ impl AgentRuntimeV2Service {
                 }
                 if let Ok(mut active) = service.active.lock() {
                     active.remove(&run_id);
-                }
+                };
                 return;
             }
         };
@@ -1121,14 +1150,12 @@ impl AgentRuntimeV2Service {
 
     fn spawn_drive(app: AppHandle, run_id: Uuid, controller_slot: ControllerSlot) {
         tauri::async_runtime::spawn(async move {
-            let outcome_result = {
+            let handle = tauri::async_runtime::spawn(async move {
                 let mut guard = controller_slot.lock().await;
-                let Some(controller) = guard.as_mut() else {
-                    return;
-                };
-                controller.run_to_interrupt().await
-            };
-            Self::handle_spawn_result(&app, run_id, outcome_result).await;
+                let controller = guard.as_mut()?;
+                Some(controller.run_to_interrupt().await)
+            });
+            Self::await_controller_task(&app, run_id, handle).await;
         });
     }
 
