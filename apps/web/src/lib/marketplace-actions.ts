@@ -3,25 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { publishMarketplacePlugin } from "@/lib/data/marketplace";
 import { getAdminContext } from "@/lib/data/admin";
-
-export type MarketplacePublishState = {
-  code:
-    | "idle"
-    | "created"
-    | "package_required"
-    | "too_large_for_serverless"
-    | "version_immutable"
-    | "invalid"
-    | "forbidden"
-    | "unavailable"
-    | "storage"
-    | "db"
-    | "error";
-  pluginId?: string;
-  version?: string;
-};
-
-export const initialMarketplacePublishState: MarketplacePublishState = { code: "idle" };
+import type { MarketplacePublishState } from "@/lib/marketplace-action-state";
 
 export async function publishMarketplaceAction(
   _state: MarketplacePublishState,

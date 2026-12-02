@@ -13,7 +13,7 @@ let root: Root;
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   container = document.createElement("div");
-  document.body.append(container);
+  document.body.appendChild(container);
   root = createRoot(container);
 });
 afterEach(async () => {
@@ -67,6 +67,7 @@ describe.each(["zh-CN", "en-US"] as const)("landing interactions: %s", locale =>
       ],
     };
     await render(<DownloadPicker copy={t.downloads} downloads={downloads} />);
+    expect(container.textContent).toContain("v0.1.0");
     const tabs = container.querySelectorAll<HTMLButtonElement>('[role="tab"]');
     await act(async () => tabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })));
     expect(tabs[2].getAttribute("aria-selected")).toBe("true");

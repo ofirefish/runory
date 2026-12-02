@@ -74,6 +74,10 @@ export function mapReleaseToDownloads(release: Pick<ReleaseRecord, "version" | "
   };
 }
 
-export function selectDownloadCatalog<T>(published: T | null, fallback: T): T {
-  return published ?? fallback;
+export function selectDownloadCatalog(
+  github: LatestReleaseDownloads,
+  published: LatestReleaseDownloads | null,
+): LatestReleaseDownloads {
+  if (github.version) return github;
+  return published ?? github;
 }

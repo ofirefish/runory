@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { mapReleaseAssets, primaryDownloadHref, releaseUrl } from "./github-releases";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fetchLatestReleaseDownloads, mapReleaseAssets, parseGithubRelease, primaryDownloadHref, releaseUrl } from "./github-releases";
 
 describe("mapReleaseAssets", () => {
   it("picks preferred installers per platform and architecture", () => {
@@ -39,5 +39,50 @@ describe("primaryDownloadHref", () => {
       ]),
     };
     expect(primaryDownloadHref(downloads, "macos")).toBe("https://example.com/mac-arm.dmg");
+  });
+});
+
+describe("parseGithubRelease & fetchLatestReleaseDownloads", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("extracts version and html_url from a GitHub release", () => {
+    const parsed = parseGithubRelease({
+      tag_name: "v0.1.2",
+      html_url: "https://github.com/ofirefish/runory/releases/tag/v0.1.2",
+      assets: [{ name: "Runory_0.1.2_x64_en-US.msi", browser_download_url: "https://example.com/0.1.2.msi" }],
+    });
+    expect(parsed.version).toBe("v0.1.2");
+    expect(parsed.releasePageUrl).toBe("https://github.com/ofirefish/runory/releases/tag/v0.1.2");
+    expect(parsed.assets.find(asset => asset.id === "windows")?.href).toBe("https://example.com/0.1.2.msi");
+  });
+
+  it("falls back to the newest published prerelease when /releases/latest returns 404", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("Not Found", { status: 404 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            { tag_name: "v0.2.0-draft", draft: true, assets: [] },
+            {
+              tag_name: "v0.1.2-rc.1",
+              draft: false,
+              prerelease: true,
+              html_url: "https://github.com/ofirefish/runory/releases/tag/v0.1.2-rc.1",
+              assets: [{ name: "Runory_0.1.2_x64.msi", browser_download_url: "https://example.com/rc.msi" }],
+            },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await fetchLatestReleaseDownloads();
+    expect(result.version).toBe("v0.1.2-rc.1");
+    expect(result.releasePageUrl).toBe("https://github.com/ofirefish/runory/releases/tag/v0.1.2-rc.1");
+    expect(result.assets.find(asset => asset.id === "windows")?.href).toBe("https://example.com/rc.msi");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

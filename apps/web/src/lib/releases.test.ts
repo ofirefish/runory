@@ -56,14 +56,20 @@ describe("mapReleaseToDownloads", () => {
 });
 
 describe("selectDownloadCatalog", () => {
-  it("prefers the published catalog when present", () => {
-    const published = { version: "0.2.0", assets: [], releasePageUrl: releaseUrl };
-    const github = { version: "0.1.0", assets: [], releasePageUrl: releaseUrl };
-    expect(selectDownloadCatalog(published, github)).toBe(published);
+  it("prefers the latest GitHub release when present", () => {
+    const github = { version: "v0.1.2", assets: [], releasePageUrl: releaseUrl };
+    const published = { version: "0.1.0", assets: [], releasePageUrl: releaseUrl };
+    expect(selectDownloadCatalog(github, published)).toBe(github);
   });
 
-  it("falls back to GitHub when no published catalog exists", () => {
-    const github = { version: "0.1.0", assets: [], releasePageUrl: releaseUrl };
-    expect(selectDownloadCatalog(null, github)).toBe(github);
+  it("falls back to the published catalog when GitHub has no published release", () => {
+    const github = { version: null, assets: [], releasePageUrl: releaseUrl };
+    const published = { version: "0.2.0", assets: [], releasePageUrl: releaseUrl };
+    expect(selectDownloadCatalog(github, published)).toBe(published);
+  });
+
+  it("returns the empty GitHub fallback when neither source has a release", () => {
+    const github = { version: null, assets: [], releasePageUrl: releaseUrl };
+    expect(selectDownloadCatalog(github, null)).toBe(github);
   });
 });

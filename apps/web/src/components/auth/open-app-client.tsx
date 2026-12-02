@@ -7,11 +7,14 @@ import { Button } from "@/components/ui/button";
 import { buildDesktopEmailConfirmDeepLink } from "@/lib/desktop-deep-link";
 import { type Locale, getDictionary } from "@/lib/i18n";
 import { createSupabaseBrowserClient } from "@/lib/supabase/browser";
+import { getSupabasePublicConfig } from "@/lib/supabase/config";
 
 export function OpenAppClient({ locale }: { locale: Locale }) {
   const t = getDictionary(locale).auth;
   const [deepLink, setDeepLink] = useState<string | null>(null);
-  const [status, setStatus] = useState<"loading" | "ready" | "missing">("loading");
+  const [status, setStatus] = useState<"loading" | "ready" | "missing">(() =>
+    getSupabasePublicConfig() ? "loading" : "missing",
+  );
 
   useEffect(() => {
     let active = true;
@@ -19,7 +22,6 @@ export function OpenAppClient({ locale }: { locale: Locale }) {
     const supabase = createSupabaseBrowserClient();
     if (!supabase) {
       console.info("[runory:auth]", "web:open-app:missing_config");
-      setStatus("missing");
       return;
     }
     void supabase.auth.getSession().then(({ data }) => {

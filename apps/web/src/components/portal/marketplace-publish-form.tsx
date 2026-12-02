@@ -8,9 +8,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   initialMarketplacePublishState,
-  publishMarketplaceAction,
   type MarketplacePublishState,
-} from "@/lib/marketplace-actions";
+} from "@/lib/marketplace-action-state";
+import { publishMarketplaceAction } from "@/lib/marketplace-actions";
 import { getDictionary, type Locale } from "@/lib/i18n";
 
 function messageFor(code: MarketplacePublishState["code"], t: ReturnType<typeof getDictionary>["admin"]) {

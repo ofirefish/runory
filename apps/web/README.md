@@ -44,13 +44,20 @@ Platform owners manage website download links at `/[locale]/admin/releases`:
 2. Host the packages on GitHub Releases (or another https origin).
 3. Create a draft release in the operations console, paste the four platform URLs, then Publish and Set as latest.
 
-The homepage and `/download` prefer the published release marked `is_latest`. If none exists, they fall back to the GitHub Releases API. Desktop automatic updates still use GitHub `latest.json` as documented in `docs/DESKTOP_UPDATES.md` and are not controlled by this catalog.
+The homepage and `/download` automatically read the latest published release from the GitHub Releases API (falling back to the newest published prerelease if no stable release exists yet, and then to the Supabase `app_releases` catalog if GitHub has no published release). Desktop automatic updates still use GitHub `latest.json` as documented in `docs/DESKTOP_UPDATES.md` and are not controlled by this catalog.
 
 `support_viewer` admins can inspect releases but cannot create or change them. Account administration remains read-only.
 
-## Vercel
+## Cloudflare Workers (vinext)
 
-Import the repository, select `apps/web` as the Root Directory, and add the four variables above for every deployed environment. Set `RUNORY_APP_ORIGIN` to that environment's canonical HTTPS origin. Add the matching confirmation and password-recovery URLs to the Supabase Auth redirect allow list.
+Runory Web runs on Cloudflare Workers via `vinext` and `@cloudflare/vite-plugin` (`vite.config.ts`, `cloudflare.config.ts`):
+
+- Local Workers dev: `pnpm --dir apps/web dev:vinext`
+- Production Workers build: `pnpm --dir apps/web build:vinext`
+- Local Workers preview: `pnpm --dir apps/web start:vinext`
+- Deploy to Cloudflare Workers: `pnpm --dir apps/web deploy:vinext`
+
+Configure the environment variables above (plus optional `GITHUB_TOKEN` for higher GitHub API rate limits) as Cloudflare Worker variables/secrets, and add the deployed HTTPS origin's auth callback URLs to the Supabase Auth redirect allow list.
 
 Optional: set `MARKETPLACE_ADMIN_TOKEN` for CI/scripted plugin publishes (`x-runory-marketplace-token` header). Owners can also publish from `/[locale]/admin/store`.
 

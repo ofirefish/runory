@@ -28,8 +28,24 @@ type GithubAsset = {
 type GithubRelease = {
   tag_name?: string;
   name?: string;
+  html_url?: string;
+  draft?: boolean;
+  prerelease?: boolean;
   assets?: GithubAsset[];
 };
+
+const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const RELEASES_REVALIDATE_SECONDS = 300;
+
+function resolveGithubRepo(): string {
+  const configured = process.env.GITHUB_RELEASES_REPO?.trim();
+  if (configured && GITHUB_REPO_PATTERN.test(configured)) return configured;
+  return githubRepo;
+}
+
+function repoReleasePageUrl(repo: string): string {
+  return `https://github.com/${repo}/releases`;
+}
 
 function isInstallerName(name: string): boolean {
   const lower = name.toLowerCase();
@@ -137,7 +153,25 @@ export function mapReleaseAssets(assets: GithubAsset[], fallbackUrl = releaseUrl
   return rows;
 }
 
+export function parseGithubRelease(
+  release: GithubRelease,
+  fallbackUrl = releaseUrl,
+): LatestReleaseDownloads {
+  const version = release.tag_name?.trim() || release.name?.trim() || null;
+  const pageUrl =
+    release.html_url && release.html_url.startsWith("https://")
+      ? release.html_url
+      : fallbackUrl;
+  return {
+    version,
+    assets: mapReleaseAssets(release.assets ?? [], pageUrl),
+    releasePageUrl: pageUrl,
+  };
+}
+
 export async function fetchLatestReleaseDownloads(): Promise<LatestReleaseDownloads> {
+  const repo = resolveGithubRepo();
+  const fallbackUrl = repoReleasePageUrl(repo);
   const headers: HeadersInit = {
     Accept: "application/vnd.github+json",
     "User-Agent": "runory-website",
@@ -146,22 +180,35 @@ export async function fetchLatestReleaseDownloads(): Promise<LatestReleaseDownlo
   if (token) headers.Authorization = `Bearer ${token}`;
 
   try {
-    const response = await fetch(`https://api.github.com/repos/${githubRepo}/releases/latest`, {
+    const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
       headers,
-      next: { revalidate: 3600 },
+      next: { revalidate: RELEASES_REVALIDATE_SECONDS },
     });
-    if (!response.ok) {
-      return { version: null, assets: mapReleaseAssets([]), releasePageUrl: releaseUrl };
+    if (response.ok) {
+      const release = (await response.json()) as GithubRelease;
+      if (!release.draft) {
+        return parseGithubRelease(release, fallbackUrl);
+      }
     }
-    const release = (await response.json()) as GithubRelease;
-    const version = release.tag_name ?? release.name ?? null;
-    return {
-      version,
-      assets: mapReleaseAssets(release.assets ?? []),
-      releasePageUrl: releaseUrl,
-    };
+
+    // Fall back to the newest published prerelease when no stable release exists yet.
+    if (response.status === 404) {
+      const listResponse = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=10`, {
+        headers,
+        next: { revalidate: RELEASES_REVALIDATE_SECONDS },
+      });
+      if (listResponse.ok) {
+        const releases = (await listResponse.json()) as GithubRelease[];
+        const published = releases.find(item => !item.draft);
+        if (published) {
+          return parseGithubRelease(published, fallbackUrl);
+        }
+      }
+    }
+
+    return { version: null, assets: mapReleaseAssets([], fallbackUrl), releasePageUrl: fallbackUrl };
   } catch {
-    return { version: null, assets: mapReleaseAssets([]), releasePageUrl: releaseUrl };
+    return { version: null, assets: mapReleaseAssets([], fallbackUrl), releasePageUrl: fallbackUrl };
   }
 }
 
