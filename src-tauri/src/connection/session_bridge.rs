@@ -350,21 +350,31 @@ impl BastionSessionBridge {
         &self,
         session_id: SessionId,
         command: crate::ssh::RemoteCommand,
-        cancellation: tokio::sync::watch::Receiver<bool>,
+        mut cancellation: tokio::sync::watch::Receiver<bool>,
     ) -> AppResult<crate::ssh::RemoteExecResult> {
+        let deadline = tokio::time::Instant::now() + command.timeout();
         let channel = {
             let sessions = self.sessions.read().await;
             let session = sessions.get(&session_id).ok_or(AppError::SessionNotFound)?;
             let BastionConnection::SshInteractive { session: ssh } = &session.connection;
-            if ssh.client.is_closed() {
-                return Err(AppError::ConnectionLost);
-            }
-            ssh.client
-                .channel_open_session()
-                .await
-                .map_err(|_| AppError::ExecFailed)?
+            crate::ssh::ExecChannel::open_session_cancellable(
+                &ssh.client,
+                command.timeout(),
+                &mut cancellation,
+            )
+            .await?
         };
-        crate::ssh::ExecChannel::run_on_channel(channel, command, cancellation).await
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = channel.close().await;
+            return Err(AppError::ExecTimedOut);
+        }
+        crate::ssh::ExecChannel::run_on_channel(
+            channel,
+            command.with_timeout(remaining),
+            cancellation,
+        )
+        .await
     }
 }
 

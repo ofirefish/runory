@@ -76,6 +76,10 @@ impl RemoteCommand {
         Ok(self)
     }
 
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout.min(Duration::from_secs(600));
         self
@@ -122,25 +126,58 @@ impl ExecChannel {
         Self::run_cancellable(client, command, rx).await
     }
 
-    /// Runs a command on an isolated SSH ExecChannel over any russh client
-    /// handler (Direct, JumpHost, or Bastion), returning exact exit_code and
-    /// separated stdout/stderr with active cancellation and channel teardown.
-    pub(crate) async fn run_cancellable<H: client::Handler + 'static>(
-        client: Arc<client::Handle<H>>,
-        command: RemoteCommand,
-        cancellation: watch::Receiver<bool>,
-    ) -> AppResult<RemoteExecResult> {
+    /// Opens an isolated SSH session channel bounded by `timeout` and active
+    /// cancellation so half-open TCP connections or stalled sshd servers cannot
+    /// hang callers indefinitely.
+    pub(crate) async fn open_session_cancellable<H: client::Handler + 'static>(
+        client: &client::Handle<H>,
+        timeout: Duration,
+        cancellation: &mut watch::Receiver<bool>,
+    ) -> AppResult<russh::Channel<russh::client::Msg>> {
         if *cancellation.borrow() {
             return Err(AppError::TransferCancelled);
         }
         if client.is_closed() {
             return Err(AppError::ConnectionLost);
         }
-        let channel = client
-            .channel_open_session()
+        let open_fut = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = cancellation.changed() => {
+                        let _ = changed;
+                        if *cancellation.borrow() {
+                            return Err(AppError::TransferCancelled);
+                        }
+                    }
+                    result = client.channel_open_session() => {
+                        return result.map_err(|_| AppError::ExecFailed);
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(timeout, open_fut)
             .await
-            .map_err(|_| AppError::ExecFailed)?;
-        Self::run_on_channel(channel, command, cancellation).await
+            .map_err(|_| AppError::ExecTimedOut)?
+    }
+
+    /// Runs a command on an isolated SSH ExecChannel over any russh client
+    /// handler (Direct, JumpHost, or Bastion), returning exact exit_code and
+    /// separated stdout/stderr with active cancellation and channel teardown.
+    pub(crate) async fn run_cancellable<H: client::Handler + 'static>(
+        client: Arc<client::Handle<H>>,
+        command: RemoteCommand,
+        mut cancellation: watch::Receiver<bool>,
+    ) -> AppResult<RemoteExecResult> {
+        let deadline = tokio::time::Instant::now() + command.timeout;
+        let channel =
+            Self::open_session_cancellable(&client, command.timeout, &mut cancellation).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = channel.close().await;
+            return Err(AppError::ExecTimedOut);
+        }
+        Self::run_on_channel(channel, command.with_timeout(remaining), cancellation).await
     }
 
     pub(crate) async fn run_on_channel(

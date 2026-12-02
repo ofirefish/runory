@@ -1061,12 +1061,15 @@ impl AgentRuntimeV2Service {
         let outcome = match outcome_result {
             Ok(outcome) => outcome,
             Err(error) => {
+                let error_code = error.code();
+                tracing::warn!(%run_id, error_code, "agent controller task terminated with error");
+                service.emit_spawn_failure(run_id, error_code);
                 if let Some(parent) = parent {
                     let _ = service.record_fleet_child_outcome(
                         parent.fleet_run_id,
                         run_id,
                         FleetChildOutcomeV2::Failed,
-                        Some(error.code().into()),
+                        Some(error_code.into()),
                     );
                 }
                 if let Ok(mut active) = service.active.lock() {
@@ -1094,6 +1097,26 @@ impl AgentRuntimeV2Service {
                 )
                 .await;
         }
+    }
+
+    fn emit_spawn_failure(&self, run_id: Uuid, error_code: &str) {
+        let Ok(Some(mut run)) = AgentRunStore::get(self.database.as_ref(), run_id) else {
+            return;
+        };
+        if run.state().is_terminal() {
+            return;
+        }
+        let seq = run.next_event_sequence();
+        let _ = run.transition_to(AgentRunStateV2::Failed);
+        let _ = AgentRunStore::save(self.database.as_ref(), &run);
+        let _ = self.events.append(AgentEventEnvelope {
+            run_id,
+            seq,
+            timestamp_epoch_ms: super::run::now_epoch_ms(),
+            event: AgentEvent::RunFailed {
+                error_code: error_code.to_owned(),
+            },
+        });
     }
 
     fn spawn_drive(app: AppHandle, run_id: Uuid, controller_slot: ControllerSlot) {
@@ -1459,5 +1482,28 @@ mod tests {
             loaded.recovery_state,
             super::super::fleet_run::FleetRecoveryStateV2::MetadataOnly
         );
+    }
+
+    #[test]
+    fn spawn_failure_emits_run_failed_and_transitions_run_to_failed() {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let service = AgentRuntimeV2Service::open(directory.path()).expect("open service");
+        let mut run = AgentRun::new(Uuid::new_v4());
+        run.transition_to(AgentRunStateV2::Running)
+            .expect("start run");
+        let run_id = run.id();
+        AgentRunStore::insert(service.database.as_ref(), run).expect("insert run");
+
+        service.emit_spawn_failure(run_id, "AGENT_CONTROLLER_ERROR");
+
+        let persisted = AgentRunStore::get(service.database.as_ref(), run_id)
+            .expect("load run")
+            .expect("run exists");
+        assert_eq!(persisted.state(), AgentRunStateV2::Failed);
+        let events = service.events_after(run_id, 0).expect("load events");
+        assert!(events.iter().any(|envelope| matches!(
+            &envelope.event,
+            AgentEvent::RunFailed { error_code } if error_code == "AGENT_CONTROLLER_ERROR"
+        )));
     }
 }

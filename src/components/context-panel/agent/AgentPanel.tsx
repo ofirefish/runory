@@ -111,6 +111,7 @@ export function AgentPanel({ profile, sessionId, connected, state, onNewTerminal
   const sessionTabs = useSessionStore((store) => store.tabs);
   const mentionOptions = buildAgentMentionOptions(catalogProfiles, catalogGroups, sessionTabs);
   const lastSeqRef = useRef<Record<string, number>>({});
+  const startRequestRef = useRef<Record<string, number>>({});
   const subscriptionRef = useRef<AgentRunSubscription | null>(null);
   const fleetSeqRef = useRef(0);
   const [remediationPlans, setRemediationPlans] = useState<RemediationPlan[]>([]);
@@ -311,14 +312,26 @@ export function AgentPanel({ profile, sessionId, connected, state, onNewTerminal
       }
       return;
     }
-    patch({ running: true, lastErrorCode: null, events: [], currentApproach: undefined, pendingApproval: undefined, pendingQuestion: undefined });
+    const requestId = (startRequestRef.current[serverKey] ?? 0) + 1;
+    startRequestRef.current[serverKey] = requestId;
+    patch({ runId: null, runState: null, running: true, lastErrorCode: null, events: [], currentApproach: undefined, pendingApproval: undefined, pendingQuestion: undefined });
     window.dispatchEvent(new Event("runory:agent-run"));
     try {
       const response = await startAgentV2Run(sessionId, trimmed);
+      if (startRequestRef.current[serverKey] !== requestId) {
+        void cancelAgentV2Run(response.runId).catch(() => undefined);
+        return;
+      }
       lastSeqRef.current[serverKey] = 0;
       patch({ runId: response.runId, running: true, displayContext: response.context });
       await bindSubscription(response.runId);
+      if (startRequestRef.current[serverKey] !== requestId) {
+        subscriptionRef.current?.unsubscribe();
+        subscriptionRef.current = null;
+        void cancelAgentV2Run(response.runId).catch(() => undefined);
+      }
     } catch (error) {
+      if (startRequestRef.current[serverKey] !== requestId) return;
       patch({ running: false, lastErrorCode: appErrorCode(error) });
       window.dispatchEvent(new Event("runory:agent-done"));
     }
@@ -342,9 +355,10 @@ export function AgentPanel({ profile, sessionId, connected, state, onNewTerminal
   };
 
   const cancelRun = () => {
-    if (!model.runId) return;
+    startRequestRef.current[serverKey] = (startRequestRef.current[serverKey] ?? 0) + 1;
     patch({ running: false });
     window.dispatchEvent(new Event("runory:agent-done"));
+    if (!model.runId) return;
     void cancelAgentV2Run(model.runId).catch((error) => {
       patch({ lastErrorCode: appErrorCode(error) });
     });
@@ -505,6 +519,7 @@ export function AgentPanel({ profile, sessionId, connected, state, onNewTerminal
 
   const newConversation = () => {
     historyRequest.current += 1;
+    startRequestRef.current[serverKey] = (startRequestRef.current[serverKey] ?? 0) + 1;
     subscriptionRef.current?.unsubscribe();
     subscriptionRef.current = null;
     setHistoryLoading(false);
