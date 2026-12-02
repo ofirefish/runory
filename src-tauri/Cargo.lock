@@ -5176,7 +5176,7 @@ dependencies = [
 
 [[package]]
 name = "runory"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2 0.5.3",
