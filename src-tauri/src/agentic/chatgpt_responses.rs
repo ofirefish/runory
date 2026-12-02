@@ -70,11 +70,13 @@ pub(super) async fn parse_chatgpt_responses(
         _ => {}
     }
     let mut parser = ResponseStream::default();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| AppError::ModelUnavailable)?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        if error.is_timeout() {
+            AppError::ModelTimeout
+        } else {
+            AppError::ModelUnavailable
+        }
+    })? {
         if let Some(result) = parser.push(&chunk)? {
             return Ok(result);
         }

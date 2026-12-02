@@ -70,6 +70,9 @@ const OBSERVATION_CONTEXT_TTL_MS: u64 = 30_000;
 const GENERIC_TOOL_FAILURE_CODE: &str = "TOOL_FAILED";
 const COMMAND_EVENT_PREVIEW_CHARS: usize = 8 * 1024;
 const MAX_REASONER_RECOVERIES: u32 = 2;
+/// Hard per-round wall-clock ceiling for `reasoner.decide()` so a stalled
+/// upstream model stream or proxy can never leave the UI stuck in "Analyzing...".
+const MAX_REASONER_ROUND_TIMEOUT_MS: u64 = 95_000;
 
 fn recoverable_reasoner_error(code: &str) -> bool {
     matches!(
@@ -1065,6 +1068,12 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                     verification_required: self.pending_command_verification,
                     context: &context,
                 };
+                let remaining_budget_ms = self
+                    .budget
+                    .time_budget_ms
+                    .saturating_sub(self.current_elapsed_ms())
+                    .max(1);
+                let round_timeout_ms = remaining_budget_ms.min(MAX_REASONER_ROUND_TIMEOUT_MS);
                 let mut cancel_rx = self.cancellation.clone();
                 let outcome = tokio::select! {
                     biased;
@@ -1075,12 +1084,24 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                             }
                         }
                     } => None,
-                    res = self.reasoner.decide(&input) => Some(res),
+                    timed = tokio::time::timeout(
+                        std::time::Duration::from_millis(round_timeout_ms),
+                        self.reasoner.decide(&input),
+                    ) => Some(timed),
                 };
                 (outcome, tokens)
             };
-            let Some(decision) = decide_outcome else {
+            let Some(timed_decision) = decide_outcome else {
                 return self.finish_cancelled();
+            };
+            let decision = match timed_decision {
+                Ok(decision) => decision,
+                Err(_) => {
+                    if self.current_elapsed_ms() >= self.budget.time_budget_ms {
+                        return self.fail(AGENT_TIME_BUDGET_EXCEEDED);
+                    }
+                    return self.fail_reasoner("MODEL_TIMEOUT".into());
+                }
             };
             self.metrics.record_reasoner_round(context_tokens);
             let decision = match decision {
@@ -3626,5 +3647,44 @@ mod tests {
         .expect("cancelled outcome");
         assert_eq!(outcome, RunOutcome::Cancelled);
         assert_eq!(controller.state(), AgentRunStateV2::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn stalled_in_flight_reasoner_is_bounded_by_time_budget() {
+        struct HangingReasoner;
+        #[async_trait::async_trait]
+        impl Reasoner for HangingReasoner {
+            async fn decide(
+                &self,
+                _input: &ReasonerInput<'_>,
+            ) -> Result<AgentDecision, super::super::reasoner::ReasonerError> {
+                std::future::pending().await
+            }
+        }
+
+        let harness = Harness::new();
+        let mut controller = harness.auto_controller(
+            HangingReasoner,
+            FnDispatcher(|call: &PreparedToolCall| success_outcome(call, "")),
+            RunBudget {
+                time_budget_ms: 40,
+                ..RunBudget::default()
+            },
+        );
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            controller.run_to_interrupt(),
+        )
+        .await
+        .expect("stalled reasoner must not hang past time budget")
+        .expect("timeout failure outcome");
+        assert_eq!(
+            outcome,
+            RunOutcome::Failed {
+                error_code: AGENT_TIME_BUDGET_EXCEEDED
+            }
+        );
+        assert_eq!(controller.state(), AgentRunStateV2::Failed);
     }
 }
