@@ -1132,6 +1132,8 @@ fn is_provably_read_only(prog: &str, args: &[String]) -> bool {
                     .iter()
                     .all(|a| matches!(a.as_str(), "-t" | "-T" | "-v" | "-V" | "-q"))
         }
+        "sshd" => is_read_only_sshd(args),
+        "ssh-keygen" => is_read_only_ssh_keygen(args),
         "pm2" => {
             matches!(
                 first_non_flag(args),
@@ -1209,6 +1211,64 @@ fn is_provably_read_only(prog: &str, args: &[String]) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_read_only_sshd(args: &[String]) -> bool {
+    let mut has_read_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-t" | "-T" | "-V" => has_read_mode = true,
+            "-f" => {
+                i += 1;
+                if i >= args.len() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        i += 1;
+    }
+    has_read_mode
+}
+
+fn is_read_only_ssh_keygen(args: &[String]) -> bool {
+    let mut has_read_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return false;
+        }
+        let Some(flags) = arg.strip_prefix('-') else {
+            return false;
+        };
+        if flags.is_empty() || flags.starts_with('-') {
+            return false;
+        }
+        let mut chars = flags.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                'l' | 'B' => has_read_mode = true,
+                'v' => {}
+                'f' | 'E' | 'F' => {
+                    if ch == 'F' {
+                        has_read_mode = true;
+                    }
+                    if chars.peek().is_none() {
+                        i += 1;
+                        if i >= args.len() {
+                            return false;
+                        }
+                    }
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        i += 1;
+    }
+    has_read_mode
 }
 
 fn first_non_flag(args: &[String]) -> Option<&str> {
@@ -1360,5 +1420,50 @@ mod tests {
         let res = classify_shell_command("rm -rf /tmp/.xmrig");
         assert_eq!(res.tier, ShellRiskTier::L2ControlledWrite);
         assert_eq!(res.mutability, CommandMutability::Mutating);
+    }
+
+    #[test]
+    fn classifies_read_only_ssh_keygen_and_sshd_strictly() {
+        let read_cmds = [
+            "ssh-keygen -lf ~/.ssh/authorized_keys",
+            "ssh-keygen -l -f ~/.ssh/authorized_keys",
+            "ssh-keygen -E sha256 -lvf ~/.ssh/authorized_keys",
+            "ls -la ~/.ssh && ssh-keygen -lf ~/.ssh/authorized_keys && wc -l ~/.ssh/authorized_keys",
+            "sshd -t",
+            "sudo sshd -T",
+            "sshd -t -f /etc/ssh/sshd_config",
+        ];
+        for cmd in read_cmds {
+            let res = classify_shell_command(cmd);
+            assert_eq!(
+                res.tier,
+                ShellRiskTier::L0SafeRead,
+                "expected L0 for `{cmd}`, got {res:?}"
+            );
+            assert_eq!(res.mutability, CommandMutability::ReadIntent);
+        }
+
+        // Fingerprint of ~/.ssh/id_ed25519.pub still hits the /.ssh/id_ sensitive read heuristic,
+        // but must be classified as ReadIntent so it satisfies verification.
+        let pub_fp = classify_shell_command("ssh-keygen -lf ~/.ssh/id_ed25519.pub");
+        assert_eq!(pub_fp.mutability, CommandMutability::ReadIntent);
+        assert!(pub_fp.tier <= ShellRiskTier::L1SensitiveRead);
+
+        let non_read_cmds = [
+            "ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N ''",
+            "ssh-keygen -R 127.0.0.1",
+            "ssh-keygen -p -f ~/.ssh/id_ed25519",
+            "ssh-keygen -A",
+            "ssh-keygen -f ~/.ssh/id_ed25519",
+            "sshd -D",
+        ];
+        for cmd in non_read_cmds {
+            let res = classify_shell_command(cmd);
+            assert!(
+                res.tier >= ShellRiskTier::L2ControlledWrite,
+                "expected L2+ for `{cmd}`, got {res:?}"
+            );
+            assert_ne!(res.mutability, CommandMutability::ReadIntent);
+        }
     }
 }

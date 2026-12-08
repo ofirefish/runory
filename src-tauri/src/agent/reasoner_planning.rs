@@ -217,7 +217,7 @@ fn command_history(
     );
     if input.verification_required {
         content.push_str(
-            "\nRUNTIME REQUIREMENT: A mutating or unknown command was executed. You MUST propose a single read-oriented verification command next (action propose). Do not answer/final until that verification command succeeds.",
+            "\nRUNTIME REQUIREMENT: A mutating or unknown command was executed. You MUST propose a single provably read-only verification command next (action propose, e.g. ls, stat, cat, head, tail, grep, wc, ss, ps, systemctl status/is-active, nginx -t, sshd -t, or ssh-keygen -lf). Do NOT chain ssh, scripts, or write/unknown commands in the verification step, and do not answer/final until that read-only verification command succeeds.",
         );
     }
     if let Some(context) = host_context {

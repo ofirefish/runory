@@ -63,6 +63,8 @@ pub const AGENT_TIME_BUDGET_EXCEEDED: &str = "AGENT_TIME_BUDGET_EXCEEDED";
 pub const AGENT_GOAL_INVALID: &str = "AGENT_GOAL_INVALID";
 pub const AGENT_NOT_AWAITING_USER: &str = "AGENT_NOT_AWAITING_USER";
 pub const AGENT_NOT_AWAITING_APPROVAL: &str = "AGENT_NOT_AWAITING_APPROVAL";
+pub(crate) const COMMAND_VERIFICATION_REQUIRED_SUMMARY: &str =
+    "A mutating or unknown command requires a successful follow-up verification command before completion.";
 pub const AGENT_INVALID_USER_INPUT: &str = "AGENT_INVALID_USER_INPUT";
 
 const MAX_GOAL_BYTES: usize = 8 * 1024;
@@ -218,6 +220,7 @@ pub struct AgentController<R: Reasoner, D: ToolDispatcher> {
     rounds_used: u32,
     tool_calls_used: u32,
     pending_command_verification: bool,
+    verification_reminder_sent: bool,
     pending_command_analysis: Option<Uuid>,
     /// Bounded recoveries for flaky model JSON / empty replies before failing.
     consecutive_reasoner_recoveries: u32,
@@ -273,6 +276,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             rounds_used: 0,
             tool_calls_used: 0,
             pending_command_verification: false,
+            verification_reminder_sent: false,
             pending_command_analysis: None,
             consecutive_reasoner_recoveries: 0,
             active_elapsed_ms: 0,
@@ -333,6 +337,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             rounds_used,
             tool_calls_used,
             pending_command_verification: false,
+            verification_reminder_sent: false,
             pending_command_analysis: None,
             consecutive_reasoner_recoveries: 0,
             active_elapsed_ms: elapsed_ms,
@@ -390,6 +395,10 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
 
     pub fn restore_pending_command_verification(&mut self, required: bool) {
         self.pending_command_verification = required;
+    }
+
+    pub fn restore_verification_reminder_sent(&mut self, sent: bool) {
+        self.verification_reminder_sent = sent;
     }
 
     pub fn with_pause(mut self, pause: watch::Receiver<bool>) -> Self {
@@ -584,6 +593,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             content: content.clone(),
         })?;
         self.emit(AgentEvent::UserInputReceived)?;
+        self.verification_reminder_sent = false;
         self.user_replies.push(content.clone());
         self.observations.push(Observation {
             tool_call_id: None,
@@ -936,11 +946,19 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         outcome: CommandOutcome,
     ) -> Result<(), AgentControllerError> {
         match command.mutability {
-            CommandMutability::Mutating | CommandMutability::Unknown => {
+            CommandMutability::Mutating => {
+                self.pending_command_verification = true;
+                self.verification_reminder_sent = false;
+            }
+            CommandMutability::Unknown => {
+                // Keep `verification_reminder_sent` intact so running another
+                // unclassified command after a verification reminder cannot
+                // reset the loop guard.
                 self.pending_command_verification = true;
             }
             CommandMutability::ReadIntent if outcome.success => {
                 self.pending_command_verification = false;
+                self.verification_reminder_sent = false;
             }
             CommandMutability::ReadIntent => {}
         }
@@ -1155,19 +1173,19 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                 }
             };
 
-            self.emit_pending_command_analysis(&validated)?;
+            if !(matches!(&validated, ValidatedDecision::Final { .. })
+                && self.pending_command_verification)
+            {
+                self.emit_pending_command_analysis(&validated)?;
+            }
 
             match validated {
                 ValidatedDecision::Final { summary } => {
                     if self.pending_command_verification {
-                        let already_notified =
-                            self.observations.last().is_some_and(|observation| {
-                                observation.error_code.as_deref()
-                                    == Some("COMMAND_VERIFICATION_REQUIRED")
-                            });
-                        if already_notified {
-                            // Avoid spamming the same observation; park so the
-                            // user can Stop or steer instead of burning rounds.
+                        if self.verification_reminder_sent {
+                            // Avoid spamming the same observation or looping on
+                            // unclassified follow-up commands; park so the user
+                            // can Stop or steer instead of burning rounds.
                             let question = "A mutating or unknown command still requires a successful read-only verification command before completion. Propose a verification command, or stop the run.".to_string();
                             self.emit(AgentEvent::UserInputRequired {
                                 question: question.clone(),
@@ -1178,7 +1196,9 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                             }))?;
                             return Ok(RunOutcome::AwaitingUser { question });
                         }
-                        let verification_summary = "A mutating or unknown command requires a successful follow-up verification command before completion.".to_string();
+                        self.verification_reminder_sent = true;
+                        let verification_summary =
+                            COMMAND_VERIFICATION_REQUIRED_SUMMARY.to_string();
                         self.emit(AgentEvent::ObservationAdded {
                             summary: verification_summary.clone(),
                         })?;
@@ -1188,7 +1208,10 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                             success: false,
                             error_code: Some("COMMAND_VERIFICATION_REQUIRED".into()),
                             summary: verification_summary,
-                            detail: None,
+                            detail: Some(
+                                "The previous command was classified as mutating or unknown (not provably read-only), so it did not satisfy the post-change verification gate. Propose ONE simple provably read-only verification command next (for example: ls, stat, cat, head, tail, grep, wc, ss, ps, systemctl status, nginx -t, sshd -t, or ssh-keygen -lf) without chaining ssh, scripts, or write commands."
+                                    .into(),
+                            ),
                         });
                         continue;
                     }
@@ -3314,8 +3337,12 @@ mod tests {
             FnDispatcher(|_: &PreparedToolCall| panic!("no tools")),
             RunBudget::default(),
         );
+        controller.session_id = Some(Uuid::new_v4());
         controller.restore_pending_command_verification(true);
-        let outcome = controller.run_to_interrupt().await.expect("run");
+        let mut outcome = controller.run_to_interrupt().await.expect("run");
+        if let RunOutcome::AwaitingApproval { approval_id, .. } = outcome {
+            outcome = controller.approve(approval_id).await.expect("approve");
+        }
         assert!(matches!(outcome, RunOutcome::AwaitingUser { .. }));
         assert_eq!(controller.state(), AgentRunStateV2::AwaitingUser);
         let types = harness.event_types(controller.run_id());
@@ -3327,6 +3354,156 @@ mod tests {
             1
         );
         assert!(types.contains(&"user_input_required"));
+    }
+
+    #[tokio::test]
+    async fn unknown_followup_command_does_not_reset_verification_loop_guard_or_leak_rejected_final()
+    {
+        use super::super::decision::CommandProposalRequest;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CommandOkDispatcher;
+
+        #[async_trait]
+        impl ToolDispatcher for CommandOkDispatcher {
+            async fn execute_reads(
+                &self,
+                _run_id: Uuid,
+                _calls: &[PreparedToolCall],
+            ) -> Vec<ToolOutcome> {
+                Vec::new()
+            }
+
+            async fn execute_command(
+                &self,
+                _run_id: Uuid,
+                command: &PreparedCommandProposal,
+            ) -> CommandOutcome {
+                CommandOutcome {
+                    command_id: command.command_id,
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: "VERIFY_OK".into(),
+                    stderr: String::new(),
+                    duration_ms: 12,
+                    error_code: None,
+                    cancelled: false,
+                }
+            }
+        }
+
+        let harness = Harness::new();
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_clone = Arc::clone(&step);
+        let mut controller = harness.auto_controller(
+            FnReasoner(move |_: &ReasonerInput<'_>| match step_clone.fetch_add(1, Ordering::SeqCst)
+            {
+                0 => Ok(final_answer("Already configured and verified.")),
+                1 => Ok(AgentDecision::CommandProposal(CommandProposalRequest {
+                    command: "ssh -p 22022 -o BatchMode=yes dbtunnel@127.0.0.1 'echo VERIFY_OK'"
+                        .into(),
+                    reason_summary: "Test loopback SSH login".into(),
+                    observation_analysis: Some("Running loopback SSH test".into()),
+                })),
+                _ => Ok(final_answer("Already configured and verified.")),
+            }),
+            CommandOkDispatcher,
+            RunBudget::default(),
+        );
+        controller.session_id = Some(Uuid::new_v4());
+        controller.restore_pending_command_verification(true);
+        let mut outcome = controller.run_to_interrupt().await.expect("run");
+        if let RunOutcome::AwaitingApproval { approval_id, .. } = outcome {
+            outcome = controller.approve(approval_id).await.expect("approve");
+        }
+        assert!(matches!(outcome, RunOutcome::AwaitingUser { .. }));
+        assert_eq!(controller.state(), AgentRunStateV2::AwaitingUser);
+
+        let events = harness.events.all_events(controller.run_id()).expect("events");
+        let reminder_count = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    &e.event,
+                    AgentEvent::ObservationAdded { summary }
+                        if summary == COMMAND_VERIFICATION_REQUIRED_SUMMARY
+                )
+            })
+            .count();
+        assert_eq!(reminder_count, 1, "must not repeat verification reminder in a loop");
+        assert!(
+            !events.iter().any(|e| matches!(
+                &e.event,
+                AgentEvent::CommandAnalysisUpdated { summary, .. }
+                    if summary == "Already configured and verified."
+            )),
+            "rejected Final summary must not leak into CommandAnalysisUpdated"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_ssh_keygen_fingerprint_clears_verification_and_completes() {
+        use super::super::decision::CommandProposalRequest;
+
+        struct CommandOkDispatcher;
+
+        #[async_trait]
+        impl ToolDispatcher for CommandOkDispatcher {
+            async fn execute_reads(
+                &self,
+                _run_id: Uuid,
+                _calls: &[PreparedToolCall],
+            ) -> Vec<ToolOutcome> {
+                Vec::new()
+            }
+
+            async fn execute_command(
+                &self,
+                _run_id: Uuid,
+                command: &PreparedCommandProposal,
+            ) -> CommandOutcome {
+                CommandOutcome {
+                    command_id: command.command_id,
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: "256 SHA256:abc123 user@host (ED25519)".into(),
+                    stderr: String::new(),
+                    duration_ms: 8,
+                    error_code: None,
+                    cancelled: false,
+                }
+            }
+        }
+
+        let harness = Harness::new();
+        let mut controller = harness.auto_controller(
+            FnReasoner(|input: &ReasonerInput<'_>| {
+                if input.verification_required {
+                    Ok(AgentDecision::CommandProposal(CommandProposalRequest {
+                        command: "ls -la ~/.ssh && ssh-keygen -lf ~/.ssh/authorized_keys && wc -l ~/.ssh/authorized_keys".into(),
+                        reason_summary: "Verify authorized_keys fingerprint and permissions".into(),
+                        observation_analysis: None,
+                    }))
+                } else {
+                    Ok(final_answer("SSH key login configured and verified."))
+                }
+            }),
+            CommandOkDispatcher,
+            RunBudget::default(),
+        );
+        controller.session_id = Some(Uuid::new_v4());
+        controller.restore_pending_command_verification(true);
+        let mut outcome = controller.run_to_interrupt().await.expect("run");
+        if let RunOutcome::AwaitingApproval { approval_id, .. } = outcome {
+            outcome = controller.approve(approval_id).await.expect("approve");
+        }
+        assert_eq!(
+            outcome,
+            RunOutcome::Completed {
+                summary: "SSH key login configured and verified.".into()
+            }
+        );
+        assert_eq!(controller.state(), AgentRunStateV2::Completed);
     }
 
     #[tokio::test]
@@ -3343,6 +3520,7 @@ mod tests {
             FnDispatcher(|_: &PreparedToolCall| panic!("no tools")),
             RunBudget::default(),
         );
+        controller.session_id = Some(Uuid::new_v4());
         controller.restore_pending_command_verification(true);
         let outcome = controller.run_to_interrupt().await.expect("run");
         assert_eq!(outcome, RunOutcome::Cancelled);

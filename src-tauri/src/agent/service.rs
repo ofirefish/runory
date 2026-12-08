@@ -969,7 +969,8 @@ impl AgentRuntimeV2Service {
             .map_err(AgentControllerError::Store)?;
         let goal = extract_goal(&events).ok_or(AgentControllerError::InvalidGoal)?;
         let (observations, user_replies) = extract_loop_state(&events);
-        let pending_command_verification = extract_pending_command_verification(&events);
+        let (pending_command_verification, verification_reminder_sent) =
+            extract_command_verification_state(&events);
         let checkpoint = CheckpointStore::get(self.database.as_ref(), run_id)
             .map_err(AgentControllerError::Store)?;
         let budget = checkpoint_budget(checkpoint.as_ref());
@@ -1004,6 +1005,7 @@ impl AgentRuntimeV2Service {
                 controller.restore_facts_from_checkpoint(checkpoint);
             }
             controller.restore_pending_command_verification(pending_command_verification);
+            controller.restore_verification_reminder_sent(verification_reminder_sent);
             controller.with_pause(active.pause.subscribe())
         })
     }
@@ -1329,9 +1331,10 @@ fn extract_loop_state(events: &[AgentEventEnvelope]) -> (Vec<Observation>, Vec<S
     (observations, user_replies)
 }
 
-fn extract_pending_command_verification(events: &[AgentEventEnvelope]) -> bool {
+fn extract_command_verification_state(events: &[AgentEventEnvelope]) -> (bool, bool) {
     let mut mutability_by_command = HashMap::new();
     let mut required = false;
+    let mut reminder_sent = false;
     for envelope in events {
         match &envelope.event {
             AgentEvent::CommandProposed {
@@ -1343,23 +1346,49 @@ fn extract_pending_command_verification(events: &[AgentEventEnvelope]) -> bool {
             }
             AgentEvent::CommandCompleted { command_id, .. } => {
                 match mutability_by_command.get(command_id).map(String::as_str) {
-                    Some("read") => required = false,
-                    Some("mutating" | "unknown") => required = true,
+                    Some("read") => {
+                        required = false;
+                        reminder_sent = false;
+                    }
+                    Some("mutating") => {
+                        required = true;
+                        reminder_sent = false;
+                    }
+                    Some("unknown") => {
+                        required = true;
+                    }
                     _ => {}
                 }
             }
             AgentEvent::CommandFailed { command_id, .. } => {
-                if matches!(
-                    mutability_by_command.get(command_id).map(String::as_str),
-                    Some("mutating" | "unknown")
-                ) {
-                    required = true;
+                match mutability_by_command.get(command_id).map(String::as_str) {
+                    Some("mutating") => {
+                        required = true;
+                        reminder_sent = false;
+                    }
+                    Some("unknown") => {
+                        required = true;
+                    }
+                    _ => {}
                 }
+            }
+            AgentEvent::ObservationAdded { summary }
+                if summary == super::controller::COMMAND_VERIFICATION_REQUIRED_SUMMARY =>
+            {
+                reminder_sent = true;
+            }
+            AgentEvent::UserInputReceived => {
+                reminder_sent = false;
             }
             _ => {}
         }
     }
-    required
+    (required, reminder_sent)
+}
+
+#[cfg(test)]
+fn extract_pending_command_verification(events: &[AgentEventEnvelope]) -> bool {
+    extract_command_verification_state(events).0
 }
 
 fn store_error(error: AgentStoreError) -> AppError {
@@ -1461,6 +1490,91 @@ mod tests {
             ),
         ]);
         assert!(!extract_pending_command_verification(&events));
+    }
+
+    #[test]
+    fn extract_command_verification_state_preserves_reminder_across_unknown_followup() {
+        let run_id = Uuid::new_v4();
+        let write_id = Uuid::new_v4();
+        let unknown_id = Uuid::new_v4();
+        let read_id = Uuid::new_v4();
+        let mut events = vec![
+            envelope(
+                run_id,
+                1,
+                AgentEvent::CommandProposed {
+                    command_id: write_id,
+                    command: "chmod 600 ~/.ssh/authorized_keys".into(),
+                    reason: "Tighten permissions".into(),
+                    risk: "high".into(),
+                    mutability: "mutating".into(),
+                },
+            ),
+            envelope(
+                run_id,
+                2,
+                AgentEvent::CommandCompleted {
+                    command_id: write_id,
+                    exit_code: Some(0),
+                    output_preview: String::new(),
+                    duration_ms: 1,
+                },
+            ),
+            envelope(
+                run_id,
+                3,
+                AgentEvent::ObservationAdded {
+                    summary: crate::agent::controller::COMMAND_VERIFICATION_REQUIRED_SUMMARY.into(),
+                },
+            ),
+            envelope(
+                run_id,
+                4,
+                AgentEvent::CommandProposed {
+                    command_id: unknown_id,
+                    command: "ssh -p 22022 dbtunnel@127.0.0.1 'echo OK'".into(),
+                    reason: "Loopback login check".into(),
+                    risk: "high".into(),
+                    mutability: "unknown".into(),
+                },
+            ),
+            envelope(
+                run_id,
+                5,
+                AgentEvent::CommandCompleted {
+                    command_id: unknown_id,
+                    exit_code: Some(0),
+                    output_preview: "OK".into(),
+                    duration_ms: 5,
+                },
+            ),
+        ];
+        assert_eq!(extract_command_verification_state(&events), (true, true));
+
+        events.extend([
+            envelope(
+                run_id,
+                6,
+                AgentEvent::CommandProposed {
+                    command_id: read_id,
+                    command: "ssh-keygen -lf ~/.ssh/authorized_keys".into(),
+                    reason: "Inspect key fingerprint".into(),
+                    risk: "low".into(),
+                    mutability: "read".into(),
+                },
+            ),
+            envelope(
+                run_id,
+                7,
+                AgentEvent::CommandCompleted {
+                    command_id: read_id,
+                    exit_code: Some(0),
+                    output_preview: "256 SHA256:abc".into(),
+                    duration_ms: 2,
+                },
+            ),
+        ]);
+        assert_eq!(extract_command_verification_state(&events), (false, false));
     }
 
     #[tokio::test]
