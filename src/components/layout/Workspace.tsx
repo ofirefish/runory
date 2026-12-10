@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import type { TerminalHandle } from "../../features/terminal/TerminalView";
 import { TerminalView } from "../../features/terminal/TerminalView";
+import { closeBaotaPanelWebview, connectBaotaProfile } from "../../lib/tauri/baota";
 import { bastionConnectFlow } from "../../lib/tauri/bastion";
 import { connectSsh, disconnectSsh, reconnectSsh, testSsh } from "../../lib/tauri/ssh";
 import { useCatalogStore } from "../../stores/catalog-store";
@@ -19,6 +20,7 @@ import { RenameWorkspaceTabDialog } from "./RenameWorkspaceTabDialog";
 import { WorkspaceTabMenu, type WorkspaceTabMenuState } from "./WorkspaceTabMenu";
 import { useTunnelDisconnect } from "../../features/tunnels/use-tunnel-disconnect";
 
+const BaotaConnectionDialog = lazy(() => import("../../features/sessions/BaotaConnectionDialog").then((module) => ({ default: module.BaotaConnectionDialog })));
 const BastionConnectionDialog = lazy(() => import("../../features/sessions/BastionConnectionDialog").then((module) => ({ default: module.BastionConnectionDialog })));
 const ConnectionDialog = lazy(() => import("../../features/sessions/ConnectionDialog").then((module) => ({ default: module.ConnectionDialog })));
 const JumpConnectionDialog = lazy(() => import("../../features/sessions/JumpConnectionDialog").then((module) => ({ default: module.JumpConnectionDialog })));
@@ -92,6 +94,13 @@ export function Workspace({ visible = true, onSelectServer, titlebarTabsHost, on
   const closeTab = async (tabId: string) => tunnelDisconnect.request(tabId, async () => {
     const tab = useSessionStore.getState().tabs.find((candidate) => candidate.id === tabId);
     if (tab?.sessionId) { try { await disconnectSsh(tab.sessionId); } catch { /* Rust may already have removed a remotely closed session. */ } }
+    if (tab) {
+      const hasOtherTabs = useSessionStore.getState().tabs.some((candidate) => candidate.id !== tabId && candidate.profileId === tab.profileId);
+      const profile = profiles.find((candidate) => candidate.id === tab.profileId);
+      if (!hasOtherTabs && profile?.connectionRoute.type === "baotaPanel") {
+        void closeBaotaPanelWebview(tab.profileId).catch(() => undefined);
+      }
+    }
     terminalRefs.current.delete(tabId);
     removeTab(tabId);
   });
@@ -118,18 +127,51 @@ export function Workspace({ visible = true, onSelectServer, titlebarTabsHost, on
     <div className="workspace-stage">
       <div className="workspace-main-column">
         {tabs.length === 0 && <div className="empty-workspace"><span className="empty-terminal-icon"><SquareTerminal size={24} /></span><strong>{t("terminal.readyTitle")}</strong><span>{t("terminal.ready")}</span><Button size="sm" onClick={onSelectServer}><CirclePlus size={15} />{t("contextPanel.selectServer")}</Button></div>}
-        {tabs.map((tab) => { const active = tab.id === activeTabId; const view = restoreWorkspaceView(tab.view); return <section key={tab.id} className={`session-workspace ${active ? "active" : ""}`} aria-hidden={!active}>
-          <ContextDock view={view} sessionId={tab.sessionId} profileId={tab.profileId} active={visible && active} onViewChange={(nextView) => setView(tab.id, nextView)} terminalContent={(toolbarHost) => <div className="terminal-panel"><div className="terminal-panel-content"><TerminalView ref={(handle) => { if (handle) terminalRefs.current.set(tab.id, handle); else terminalRefs.current.delete(tab.id); }} toolbarHost={toolbarHost} sessionId={tab.sessionId} active={visible && active && view === "terminal"} onTransportError={() => markError(tab.id, tab.connectionAttemptId)} /></div></div>} />
+        {tabs.map((tab) => { const active = tab.id === activeTabId; const view = restoreWorkspaceView(tab.view); const tabProfile = profiles.find((candidate) => candidate.id === tab.profileId); const terminalOnly = tabProfile?.connectionRoute.type === "baotaPanel"; return <section key={tab.id} className={`session-workspace ${active ? "active" : ""}`} aria-hidden={!active}>
+          <ContextDock view={view} sessionId={tab.sessionId} profileId={tab.profileId} active={visible && active} terminalOnly={terminalOnly} onViewChange={(nextView) => setView(tab.id, nextView)} terminalContent={(toolbarHost) => <div className="terminal-panel"><div className="terminal-panel-content"><TerminalView ref={(handle) => { if (handle) terminalRefs.current.set(tab.id, handle); else terminalRefs.current.delete(tab.id); }} toolbarHost={toolbarHost} sessionId={tab.sessionId} active={visible && active && (terminalOnly ? view !== "baota" : view === "terminal")} onTransportError={() => markError(tab.id, tab.connectionAttemptId)} /></div></div>} />
         </section>; })}
       </div>
       {/* ContextPanel owns its open/collapsed rail states; it must stay mounted
         so the collapsed rail remains clickable after hide. */}
       {tabs.length > 0 && <ContextPanel profile={activeProfile ?? selectedProfile} jumpProfile={activeJumpProfile} sessionId={activeTab?.sessionId ?? null} state={activeTab?.state ?? "idle"} connected={Boolean(activeTab?.sessionId)} onNewTerminal={() => activeTab && !activeTab.sessionId ? openReconnectDialog(activeTab.id) : openConnectDialog()} onDisconnect={() => { if (activeTab) void disconnectTab(activeTab.id); }} onEdit={() => setEditProfile(true)} onResize={fitTerminals} onSelectServer={onSelectServer} />}
     </div>
-    <footer className="terminal-status-bar" aria-label={t("a11y.connectionStatus")}><span><i className={statusColor(activeTab?.state ?? "idle")} />{t(`status.${activeTab?.state ?? "idle"}`)}</span><span>SSH</span><span>UTF-8</span><span className="status-spacer" /><span>{activeProfile?.name ?? t("terminal.noActiveSession")}</span><span className="font-mono">xterm-256color</span></footer>
+    <footer className="terminal-status-bar" aria-label={t("a11y.connectionStatus")}><span><i className={statusColor(activeTab?.state ?? "idle")} />{t(`status.${activeTab?.state ?? "idle"}`)}</span><span>{activeConnectionRoute?.type === "baotaPanel" ? "BT WebSSH" : "SSH"}</span><span>UTF-8</span><span className="status-spacer" /><span>{activeProfile?.name ?? t("terminal.noActiveSession")}</span><span className="font-mono">xterm-256color</span></footer>
     {tabMenu && <WorkspaceTabMenu menu={tabMenu} onClose={() => setTabMenu(null)} onCopy={() => { const tab = tabs.find((candidate) => candidate.id === tabMenu.tabId); setTabMenu(null); if (tab) setDialog({ mode: "connect", profileId: tab.profileId, title: tab.title }); }} onRename={() => { setRenamingTabId(tabMenu.tabId); setTabMenu(null); }} onCloseTab={() => { const tabId = tabMenu.tabId; setTabMenu(null); void closeTab(tabId); }} />}
     {renamingTabId && (() => { const tab = tabs.find((candidate) => candidate.id === renamingTabId); if (!tab) return null; const profile = profiles.find((candidate) => candidate.id === tab.profileId); return <RenameWorkspaceTabDialog initialTitle={tab.title ?? profile?.name ?? t("terminal.unknownProfile")} onClose={() => setRenamingTabId(null)} onSave={(title) => { renameTab(tab.id, title); setRenamingTabId(null); }} />; })()}
-    {dialog && dialogProfile && <Suspense fallback={null}>{dialogProfile.connectionRoute.type === "bastion"
+    {dialog && dialogProfile && <Suspense fallback={null}>{dialogProfile.connectionRoute.type === "baotaPanel"
+      ? <BaotaConnectionDialog
+          key={dialogProfile.id}
+          profile={dialogProfile}
+          mode={dialog.mode}
+          onClose={() => setDialog(null)}
+          onConnect={async () => {
+            const tabId = dialog.tabId ?? crypto.randomUUID();
+            if (!dialog.tabId) setDialog({ ...dialog, tabId });
+            const connectionAttemptId = crypto.randomUUID();
+            const tabExists = useSessionStore.getState().tabs.some((tab) => tab.id === tabId);
+            if (tabExists) beginReconnect(tabId, connectionAttemptId);
+            else addTab({ id: tabId, profileId: dialogProfile.id, title: dialog.title, sessionId: null, connectionAttemptId, state: "connecting", view: "terminal" });
+            const size = terminalRefs.current.get(tabId)?.dimensions() ?? { cols: 120, rows: 34 };
+            try {
+              const response = await connectBaotaProfile(
+                dialogProfile.id,
+                size.cols,
+                size.rows,
+                (event) => {
+                  if (event.event === "output") terminalRefs.current.get(tabId)?.write(event.data.bytes);
+                  else if (event.event === "state") setState(tabId, connectionAttemptId, event.data.state);
+                  else if (event.data.reason !== "terminal-closed") markClosed(tabId, connectionAttemptId);
+                },
+              );
+              attachSession(tabId, connectionAttemptId, response.sessionId);
+              void load();
+            } catch (error) {
+              setState(tabId, connectionAttemptId, "error");
+              throw error;
+            }
+          }}
+        />
+      : dialogProfile.connectionRoute.type === "bastion"
       ? <BastionConnectionDialog
           key={dialogProfile.id}
           profile={dialogProfile}

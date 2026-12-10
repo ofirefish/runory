@@ -45,9 +45,11 @@ export const pluginWorkflowExecute = (planId: string) =>
 export const pluginWorkflowCancel = (runId: string) =>
   invoke<void>("plugin_workflow_cancel", { runId });
 
-/** Bind secret:// ref in Core memory. Value never returned by list APIs. */
-export const pluginSecretBind = (secretRef: string, value: string) =>
-  invoke<void>("plugin_secret_bind", { request: { secretRef, value } });
+/** Bind secret:// ref in Core memory (optionally scoped to pluginId). Value never returned by list APIs. */
+export const pluginSecretBind = (secretRef: string, value: string, pluginId?: string) =>
+  invoke<void>("plugin_secret_bind", {
+    request: { secretRef, value, ...(pluginId ? { pluginId } : {}) },
+  });
 
 export const pluginSecretUnbind = (secretRef: string) =>
   invoke<void>("plugin_secret_unbind", { request: { secretRef } });

@@ -22,9 +22,51 @@ pub fn require_session(
     }
 }
 
+pub async fn exec_with_cancellation(
+    ctx: &ActionContext,
+    sessions: &Arc<ServerSessionManager>,
+    session_id: SessionId,
+    command: RemoteCommand,
+) -> PluginResult<crate::ssh::RemoteExecResult> {
+    use crate::agent::transport::{SessionTransport, UnifiedSessionTransport};
+    if ctx.cancellation.is_cancelled() {
+        return Err(PluginError::Cancelled);
+    }
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let token = ctx.cancellation.clone();
+    let forwarder = tokio::spawn(async move {
+        token.cancelled().await;
+        let _ = tx.send(true);
+    });
+    let transport = UnifiedSessionTransport::new(sessions, ctx.bastion.as_deref());
+    let outcome = transport.exec_cancellable(session_id, command, rx).await;
+    forwarder.abort();
+    match outcome {
+        Ok(res) => Ok(res),
+        Err(_) if ctx.cancellation.is_cancelled() => Err(PluginError::Cancelled),
+        Err(err) => Err(PluginError::RemoteExecution(format!("{err:?}"))),
+    }
+}
+
+/// Open an SFTP channel via `UnifiedSessionTransport`, supporting both Direct/JumpHost
+/// and Enterprise Bastion sessions transparently.
+pub async fn open_sftp(
+    ctx: &ActionContext,
+    sessions: &Arc<ServerSessionManager>,
+    session_id: SessionId,
+) -> PluginResult<Arc<crate::ssh::SftpChannel>> {
+    use crate::agent::transport::{SessionTransport, UnifiedSessionTransport};
+    let transport = UnifiedSessionTransport::new(sessions, ctx.bastion.as_deref());
+    transport
+        .sftp(session_id)
+        .await
+        .map_err(|err| PluginError::RemoteExecution(format!("{err:?}")))
+}
+
 pub async fn require_caps(ctx: &ActionContext, caps: &[PluginCapability]) -> PluginResult<()> {
     for cap in caps {
-        ctx.permission_service.require(&ctx.plugin_id, *cap).await?;
+        ctx.permission_service
+            .require_for_host(&ctx.plugin_id, *cap, ctx.host_id.as_deref())?;
     }
     Ok(())
 }
@@ -38,7 +80,7 @@ pub fn parse_input<T: for<'de> Deserialize<'de>>(
 }
 
 pub fn validate_remote_path(path: &str) -> PluginResult<()> {
-    if path.trim().is_empty() || path.contains('\0') || path.len() > 4096 {
+    if path.trim().is_empty() || path.contains('\0') || path.len() > 4096 || path.starts_with('-') {
         return Err(PluginError::WorkflowValidation(
             "invalid remote path".into(),
         ));
@@ -51,9 +93,10 @@ pub fn validate_remote_path(path: &str) -> PluginResult<()> {
     Ok(())
 }
 
-/// Safe bare program / command name (no path separators).
+/// Safe bare program / command name (no path separators or leading '-').
 pub fn is_safe_command_name(name: &str) -> bool {
     !name.is_empty()
+        && !name.starts_with('-')
         && !name.contains('/')
         && !name.contains('\\')
         && name
@@ -63,7 +106,7 @@ pub fn is_safe_command_name(name: &str) -> bool {
 
 /// Hostname or IP-like host: alphanumeric, dots, dashes, colons (IPv6).
 pub fn validate_hostname(host: &str) -> PluginResult<()> {
-    if host.is_empty() || host.len() > 253 {
+    if host.is_empty() || host.len() > 253 || host.starts_with('-') {
         return Err(PluginError::WorkflowValidation("invalid host".into()));
     }
     if !host
@@ -171,7 +214,7 @@ pub fn validate_git_repository(repo: &str) -> PluginResult<()> {
 
 /// Unit / service name for systemctl and systemd unit basenames.
 pub fn validate_service_name(name: &str) -> PluginResult<()> {
-    if name.is_empty() || name.len() > 256 {
+    if name.is_empty() || name.len() > 256 || name.starts_with('-') {
         return Err(PluginError::WorkflowValidation(
             "invalid service name".into(),
         ));

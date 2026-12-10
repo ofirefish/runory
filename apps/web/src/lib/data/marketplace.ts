@@ -1,6 +1,6 @@
 import "server-only";
 
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getAdminContext } from "@/lib/data/admin";
@@ -185,6 +185,14 @@ export async function getMarketplaceVersion(
   return versions.find((item) => item.version === version) ?? null;
 }
 
+export function safeDecodePathParam(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 export async function listPublisherKeys(publisherId: string): Promise<MarketplacePublisherKeyDto[] | null> {
   const supabase = await createSupabaseServerClient();
   if (!supabase) return null;
@@ -192,7 +200,7 @@ export async function listPublisherKeys(publisherId: string): Promise<Marketplac
     .from("marketplace_publisher_keys")
     .select("publisher_id,key_id,algorithm,public_key,status")
     .eq("publisher_id", publisherId)
-    .eq("status", "active")
+    .in("status", ["active", "revoked"])
     .order("key_id");
   if (error) return null;
   return (data ?? []).map((row) => ({
@@ -276,12 +284,31 @@ export async function resolvePackageDownload(
   return { signedUrl: signed.signedUrl, sha256: row.package_sha256 };
 }
 
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9.-]{2,127}$/;
+const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const PUBLISHER_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
+
+function isValidPluginId(id: string): boolean {
+  return PLUGIN_ID_RE.test(id) && !id.includes("..") && !id.endsWith(".") && !id.endsWith("-");
+}
+
+function isValidVersion(version: string): boolean {
+  return version.length <= 64 && SEMVER_RE.test(version) && !version.includes("..");
+}
+
 export async function assertMarketplaceAdminWrite(
   request: Request,
 ): Promise<{ ok: true; actorId: string } | { ok: false; status: number; error: string }> {
   const token = process.env.MARKETPLACE_ADMIN_TOKEN?.trim();
   const header = request.headers.get("x-runory-marketplace-token")?.trim();
-  if (token && header && header === token) {
+  if (token && header && constantTimeEquals(header, token)) {
     return { ok: true, actorId: "marketplace-token" };
   }
 
@@ -307,10 +334,21 @@ export async function publishMarketplacePlugin(
   const version = input.version.trim();
   const publisherId = input.publisherId.trim();
   const name = input.name.trim();
-  if (!pluginId || !version || !publisherId || !name) {
+  if (
+    !pluginId ||
+    !version ||
+    !publisherId ||
+    !name ||
+    !isValidPluginId(pluginId) ||
+    !isValidVersion(version) ||
+    !PUBLISHER_ID_RE.test(publisherId)
+  ) {
     return { ok: false, status: 400, error: "invalid" };
   }
-  if (input.packageBytes.byteLength === 0 || input.packageBytes.byteLength > MAX_PACKAGE_BYTES) {
+  if (input.packageBytes.byteLength === 0) {
+    return { ok: false, status: 400, error: "invalid" };
+  }
+  if (input.packageBytes.byteLength > MAX_PACKAGE_BYTES) {
     return { ok: false, status: 413, error: "too_large" };
   }
   if (input.packageBytes.byteLength > MAX_PUBLISH_BODY_BYTES) {
@@ -336,6 +374,26 @@ export async function publishMarketplacePlugin(
   const apiVersion = (input.apiVersion ?? "1").trim() || "1";
   const permissions = input.permissions ?? [];
 
+  // Upsert parent plugin row BEFORE inserting child version row to satisfy FK constraint.
+  const { error: pluginError } = await admin.from("marketplace_plugins").upsert(
+    {
+      id: pluginId,
+      publisher_id: publisherId,
+      name,
+      description: input.description ?? null,
+      category: input.category ?? null,
+      latest_version: version,
+      api_version: apiVersion,
+      verified: Boolean(input.verified),
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "id" },
+  );
+  if (pluginError) {
+    await admin.storage.from("plugin-packages").remove([path]);
+    return { ok: false, status: 500, error: "db" };
+  }
+
   const { error: versionError } = await admin.from("marketplace_plugin_versions").insert({
     plugin_id: pluginId,
     version,
@@ -351,22 +409,6 @@ export async function publishMarketplacePlugin(
     await admin.storage.from("plugin-packages").remove([path]);
     return { ok: false, status: 500, error: "db" };
   }
-
-  const { error: pluginError } = await admin.from("marketplace_plugins").upsert(
-    {
-      id: pluginId,
-      publisher_id: publisherId,
-      name,
-      description: input.description ?? null,
-      category: input.category ?? null,
-      latest_version: version,
-      api_version: apiVersion,
-      verified: Boolean(input.verified),
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: "id" },
-  );
-  if (pluginError) return { ok: false, status: 500, error: "db" };
 
   if (actorId !== "marketplace-token") {
     await admin.from("platform_admin_audit").insert({
@@ -396,14 +438,25 @@ export async function upsertPublisherKey(input: {
   const publisherId = input.publisherId.trim();
   const keyId = input.keyId.trim();
   const publicKey = input.publicKey.trim();
-  if (!publisherId || !keyId || !publicKey) return { ok: false, status: 400, error: "invalid" };
+  const algorithm = input.algorithm?.trim() || "ed25519";
+  const status = input.status?.trim() || "active";
+  if (
+    !publisherId ||
+    !keyId ||
+    !publicKey ||
+    !PUBLISHER_ID_RE.test(publisherId) ||
+    algorithm !== "ed25519" ||
+    (status !== "active" && status !== "revoked")
+  ) {
+    return { ok: false, status: 400, error: "invalid" };
+  }
   const { error } = await admin.from("marketplace_publisher_keys").upsert(
     {
       publisher_id: publisherId,
       key_id: keyId,
-      algorithm: input.algorithm?.trim() || "ed25519",
+      algorithm,
       public_key: publicKey,
-      status: input.status?.trim() || "active",
+      status,
     },
     { onConflict: "publisher_id,key_id" },
   );
@@ -419,16 +472,49 @@ export async function insertRevocation(input: {
 }): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
   const admin = createSupabaseAdminClient();
   if (!admin) return { ok: false, status: 503, error: "unavailable" };
+  const kind = input.kind.trim();
+  const targetId = input.targetId.trim();
+  const version = input.version?.trim() ?? "";
+  if (
+    !targetId ||
+    (kind !== "plugin" && kind !== "plugin_version" && kind !== "publisher_key") ||
+    (kind === "plugin_version" && !version)
+  ) {
+    return { ok: false, status: 400, error: "invalid" };
+  }
   const { error } = await admin.from("marketplace_revocations").upsert(
     {
-      kind: input.kind,
-      target_id: input.targetId,
-      version: input.version ?? "",
+      kind,
+      target_id: targetId,
+      version,
       reason: input.reason ?? null,
     },
     { onConflict: "kind,target_id,version" },
   );
   if (error) return { ok: false, status: 500, error: "db" };
+
+  // Propagate revocation status to version / key tables so downloads stop immediately.
+  if (kind === "plugin_version") {
+    await admin
+      .from("marketplace_plugin_versions")
+      .update({ status: "revoked" })
+      .eq("plugin_id", targetId)
+      .eq("version", version);
+  } else if (kind === "plugin") {
+    await admin
+      .from("marketplace_plugin_versions")
+      .update({ status: "revoked" })
+      .eq("plugin_id", targetId);
+  } else if (kind === "publisher_key" && targetId.includes("#")) {
+    const [publisherId, keyId] = targetId.split("#", 2);
+    if (publisherId && keyId) {
+      await admin
+        .from("marketplace_publisher_keys")
+        .update({ status: "revoked" })
+        .eq("publisher_id", publisherId)
+        .eq("key_id", keyId);
+    }
+  }
   return { ok: true };
 }
 

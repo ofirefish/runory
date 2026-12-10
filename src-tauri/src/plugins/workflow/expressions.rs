@@ -116,8 +116,9 @@ fn parse_literal_or_path(
     host_os: Option<&str>,
     step_outputs: &HashMap<String, serde_json::Value>,
 ) -> PluginResult<String> {
-    if (token.starts_with('"') && token.ends_with('"'))
-        || (token.starts_with('\'') && token.ends_with('\''))
+    if token.len() >= 2
+        && ((token.starts_with('"') && token.ends_with('"'))
+            || (token.starts_with('\'') && token.ends_with('\'')))
     {
         return Ok(token[1..token.len() - 1].to_owned());
     }

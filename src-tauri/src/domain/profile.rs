@@ -155,6 +155,27 @@ pub enum ConnectionRoute {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         insecure: bool,
     },
+    /// Baota (BT Panel) interactive WebSSH terminal route.
+    /// Panel passwords live in CredentialVault; cookies remain volatile in memory.
+    BaotaPanel {
+        #[serde(rename = "panelUrl", alias = "panel_url")]
+        panel_url: String,
+        #[serde(
+            default,
+            rename = "panelUsername",
+            alias = "panel_username",
+            skip_serializing_if = "Option::is_none"
+        )]
+        panel_username: Option<String>,
+        /// SHA-256 hex fingerprint of a user-trusted self-signed HTTPS certificate.
+        #[serde(
+            default,
+            rename = "tlsFingerprint",
+            alias = "tls_fingerprint",
+            skip_serializing_if = "Option::is_none"
+        )]
+        tls_fingerprint: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]

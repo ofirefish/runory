@@ -118,9 +118,13 @@ impl WorkflowAction for ReleaseActivateAction {
         )
         .await?;
 
-        reload_and_restart(&sessions, session_id, &parsed.service).await?;
+        let activation_outcome = async {
+            reload_and_restart(&sessions, session_id, &parsed.service).await?;
+            health_ok(&sessions, session_id, &parsed.health_url).await
+        }
+        .await;
 
-        if health_ok(&sessions, session_id, &parsed.health_url).await? {
+        if matches!(activation_outcome, Ok(true)) {
             return Ok(ActionResult::outputs_only(json!({
                 "activated": true,
                 "rolledBack": false,
@@ -130,8 +134,14 @@ impl WorkflowAction for ReleaseActivateAction {
             .sanitize());
         }
 
-        // Health failed after switch — restore previous release if known.
-        if !parsed.previous_target.is_empty() {
+        let failure_reason = match activation_outcome {
+            Ok(false) => "health check returned non-2xx/3xx".to_owned(),
+            Err(err) => err.to_string(),
+            Ok(true) => unreachable!(),
+        };
+
+        // Restart or health check failed after switch — restore previous release if known.
+        if !parsed.previous_target.is_empty() && parsed.previous_target != parsed.current_link {
             switch_current(
                 &sessions,
                 session_id,
@@ -139,18 +149,29 @@ impl WorkflowAction for ReleaseActivateAction {
                 &parsed.current_link,
             )
             .await?;
-            let _ = reload_and_restart(&sessions, session_id, &parsed.service).await;
-            let _ = health_ok(&sessions, session_id, &parsed.health_url).await;
-            return Err(PluginError::RemoteExecution(
-                "health failed after switch; restored previous release; database migration was not reversed"
-                    .into(),
-            ));
+            let rollback_restart_ok = reload_and_restart(&sessions, session_id, &parsed.service)
+                .await
+                .is_ok();
+            let rollback_healthy = if rollback_restart_ok {
+                health_ok(&sessions, session_id, &parsed.health_url)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            let rollback_status = if rollback_restart_ok && rollback_healthy {
+                "restored previous release and verified healthy"
+            } else {
+                "restored previous symlink, but rollback restart/health verification failed"
+            };
+            return Err(PluginError::RemoteExecution(format!(
+                "activation failed ({failure_reason}); {rollback_status}; database migration was not reversed"
+            )));
         }
 
-        Err(PluginError::RemoteExecution(
-            "health failed after switch; no previous target to restore; database migration was not reversed"
-                .into(),
-        ))
+        Err(PluginError::RemoteExecution(format!(
+            "activation failed ({failure_reason}); no previous target to restore; database migration was not reversed"
+        )))
     }
 }
 
@@ -171,23 +192,38 @@ async fn switch_current(
     target: &str,
     link: &str,
 ) -> PluginResult<()> {
-    let command = dynamic_program(
+    // Atomic symlink replacement: create a sibling temp symlink and rename(2) via `mv -Tf`.
+    let tmp_link = format!("{link}.tmp.{}", uuid::Uuid::new_v4().simple());
+    let mk_tmp = dynamic_program(
         "ln".into(),
-        vec![
-            "-sfn".into(),
-            "--".into(),
-            target.to_owned(),
-            link.to_owned(),
-        ],
+        vec!["-s".into(), "--".into(), target.to_owned(), tmp_link.clone()],
     )?;
-    let result = sessions
-        .exec(session_id, command)
+    let res = sessions
+        .exec(session_id, mk_tmp)
         .await
         .map_err(|err| PluginError::RemoteExecution(format!("{err:?}")))?;
-    if result.exit_code != 0 {
+    if res.exit_code != 0 {
         return Err(PluginError::RemoteExecution(format!(
-            "symlink failed with exit {}",
-            result.exit_code
+            "temp symlink failed with exit {}",
+            res.exit_code
+        )));
+    }
+    let swap = dynamic_program(
+        "mv".into(),
+        vec!["-Tf".into(), "--".into(), tmp_link.clone(), link.to_owned()],
+    )?;
+    let swap_res = sessions
+        .exec(session_id, swap)
+        .await
+        .map_err(|err| PluginError::RemoteExecution(format!("{err:?}")))?;
+    if swap_res.exit_code != 0 {
+        // Clean up temp symlink on failure.
+        if let Ok(rm) = dynamic_program("rm".into(), vec!["-f".into(), "--".into(), tmp_link]) {
+            let _ = sessions.exec(session_id, rm).await;
+        }
+        return Err(PluginError::RemoteExecution(format!(
+            "atomic symlink swap failed with exit {}",
+            swap_res.exit_code
         )));
     }
     Ok(())

@@ -86,22 +86,39 @@ pub fn inspect_package(path: &Path, runory_version: &str) -> PluginResult<Plugin
 }
 
 fn validate_logo_in_archive(package: &Path, logo: &str) -> PluginResult<()> {
-    use crate::plugins::manifest::logo::{validate_logo_path, MAX_LOGO_BYTES};
+    use crate::plugins::manifest::logo::{
+        has_valid_logo_magic_bytes, validate_logo_path, MAX_LOGO_BYTES,
+    };
     validate_logo_path(logo)?;
     let file = File::open(package).map_err(|_| PluginError::InvalidPackage)?;
     let mut archive = ZipArchive::new(file).map_err(|_| PluginError::InvalidPackage)?;
-    let normalized = logo.replace('\\', "/");
+    let normalized = logo.trim().replace('\\', "/");
     let mut found = false;
     for index in 0..archive.len() {
         let entry = archive
             .by_index(index)
             .map_err(|_| PluginError::InvalidPackage)?;
         let name = entry.name().trim_start_matches("./");
-        if name == normalized || name.ends_with(&format!("/{normalized}")) {
-            if entry.size() > MAX_LOGO_BYTES {
+        if name == normalized {
+            if entry.is_symlink() || entry.size() > MAX_LOGO_BYTES {
                 return Err(PluginError::InvalidManifest(format!(
                     "logo exceeds {MAX_LOGO_BYTES} bytes"
                 )));
+            }
+            let mut bytes = Vec::new();
+            entry
+                .take(MAX_LOGO_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|_| PluginError::InvalidPackage)?;
+            if bytes.len() as u64 > MAX_LOGO_BYTES {
+                return Err(PluginError::InvalidManifest(format!(
+                    "logo exceeds {MAX_LOGO_BYTES} bytes"
+                )));
+            }
+            if !has_valid_logo_magic_bytes(&normalized, &bytes) {
+                return Err(PluginError::InvalidManifest(
+                    "logo content does not match PNG or WebP signature".into(),
+                ));
             }
             found = true;
             break;
@@ -145,12 +162,17 @@ pub fn unpack_package(package: &Path, destination: &Path) -> PluginResult<()> {
         if archive.len() > MAX_FILE_COUNT {
             return Err(PluginError::InvalidPackage);
         }
+        let mut seen_entries = std::collections::HashSet::new();
         for index in 0..archive.len() {
             let entry = archive
                 .by_index(index)
                 .map_err(|_| PluginError::InvalidPackage)?;
             let name = entry.name().to_owned();
             validate_zip_entry_name(&name)?;
+            let normalized = name.trim_end_matches('/').to_ascii_lowercase();
+            if !seen_entries.insert(normalized) {
+                return Err(PluginError::InvalidPackage);
+            }
             if entry.is_symlink() {
                 return Err(PluginError::InvalidPackage);
             }
@@ -162,23 +184,26 @@ pub fn unpack_package(package: &Path, destination: &Path) -> PluginResult<()> {
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|_| PluginError::Storage)?;
             }
-            let size = entry.size();
-            if size > MAX_SINGLE_FILE_BYTES {
+            let declared_size = entry.size();
+            if declared_size > MAX_SINGLE_FILE_BYTES {
                 return Err(PluginError::InvalidPackage);
             }
-            extracted = extracted.saturating_add(size);
+            let remaining = MAX_EXTRACTED_BYTES.saturating_sub(extracted);
+            let read_limit = MAX_SINGLE_FILE_BYTES.min(remaining).saturating_add(1);
+            let mut buffer = Vec::new();
+            entry
+                .take(read_limit)
+                .read_to_end(&mut buffer)
+                .map_err(|_| PluginError::InvalidPackage)?;
+            let actual_size = buffer.len() as u64;
+            if actual_size > MAX_SINGLE_FILE_BYTES {
+                return Err(PluginError::InvalidPackage);
+            }
+            extracted = extracted.saturating_add(actual_size);
             if extracted > MAX_EXTRACTED_BYTES {
                 return Err(PluginError::InvalidPackage);
             }
             let mut outfile = File::create(&out_path).map_err(|_| PluginError::Storage)?;
-            let mut buffer = Vec::new();
-            entry
-                .take(MAX_SINGLE_FILE_BYTES.saturating_add(1))
-                .read_to_end(&mut buffer)
-                .map_err(|_| PluginError::InvalidPackage)?;
-            if buffer.len() as u64 > MAX_SINGLE_FILE_BYTES {
-                return Err(PluginError::InvalidPackage);
-            }
             outfile
                 .write_all(&buffer)
                 .map_err(|_| PluginError::Storage)?;
@@ -248,11 +273,39 @@ pub fn validate_zip_entry_name(name: &str) -> PluginResult<()> {
 pub fn safe_join(root: &Path, relative: &str) -> PluginResult<PathBuf> {
     validate_zip_entry_name(relative)?;
     let joined = root.join(relative);
-    let root_canon = root;
-    if !joined.starts_with(root_canon) {
+    if !joined.starts_with(root) {
         return Err(PluginError::InvalidPackage);
     }
+    // Reject symlinks on any existing prefix between root and target.
+    let mut current = root.to_path_buf();
+    for component in Path::new(relative).components() {
+        if let Component::Normal(part) = component {
+            current.push(part);
+            if let Ok(meta) = fs::symlink_metadata(&current) {
+                if meta.file_type().is_symlink() {
+                    return Err(PluginError::InvalidPackage);
+                }
+            }
+        }
+    }
     Ok(joined)
+}
+
+/// Resolve an existing package-local file strictly inside `root`, rejecting
+/// path traversal (`..`), absolute paths, and symlink escapes via `canonicalize()`.
+pub fn safe_join_existing(root: &Path, relative: &str) -> PluginResult<PathBuf> {
+    validate_zip_entry_name(relative)?;
+    let canon_root = fs::canonicalize(root).map_err(|_| PluginError::InvalidPackage)?;
+    let joined = root.join(relative);
+    let link_meta = fs::symlink_metadata(&joined).map_err(|_| PluginError::NotFound)?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(PluginError::InvalidPackage);
+    }
+    let canon_target = fs::canonicalize(&joined).map_err(|_| PluginError::InvalidPackage)?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(PluginError::InvalidPackage);
+    }
+    Ok(canon_target)
 }
 
 pub fn cleanup_stale_temp_dirs(plugins_root: &Path) -> PluginResult<()> {
@@ -261,15 +314,28 @@ pub fn cleanup_stale_temp_dirs(plugins_root: &Path) -> PluginResult<()> {
     }
     let entries = fs::read_dir(plugins_root).map_err(|_| PluginError::Storage)?;
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let name = entry.file_name();
         let text = name.to_string_lossy();
-        if text.starts_with(".tmp-") {
+        if text.starts_with(".tmp-") || text == ".download" {
             let _ = fs::remove_dir_all(entry.path());
+            continue;
         }
         // Also scan version directories one level deeper for plugin id folders.
-        if entry.path().is_dir() && !text.starts_with('.') {
+        if file_type.is_dir() && !text.starts_with('.') {
             if let Ok(inner) = fs::read_dir(entry.path()) {
                 for child in inner.flatten() {
+                    let Ok(child_type) = child.file_type() else {
+                        continue;
+                    };
+                    if child_type.is_symlink() {
+                        continue;
+                    }
                     let child_name = child.file_name();
                     if child_name.to_string_lossy().starts_with(".tmp-") {
                         let _ = fs::remove_dir_all(child.path());

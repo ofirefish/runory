@@ -44,6 +44,7 @@ impl StrongholdCredentialVault {
             CredentialKind::BastionToken => "bastion-token",
             CredentialKind::BastionAccessKey => "bastion-access-key",
             CredentialKind::BastionTargetPassword => "bastion-target-password",
+            CredentialKind::BaotaPanelPassword => "baota-panel-password",
         };
         format!("{prefix}:{profile_id}").into_bytes()
     }

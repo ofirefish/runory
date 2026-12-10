@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "required": ["projectName"],
+  "properties": {
+    "projectName": {
+      "type": "string",
+      "title": "Project Name",
+      "description": "Systemd unit / project identifier",
+      "minLength": 1,
+      "maxLength": 64
+    }
+  }
+}

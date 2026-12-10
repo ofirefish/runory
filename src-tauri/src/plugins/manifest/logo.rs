@@ -44,13 +44,29 @@ pub fn validate_logo_path(raw: &str) -> PluginResult<()> {
     }
 }
 
+/// Verify PNG or WebP magic bytes match the declared extension.
+pub fn has_valid_logo_magic_bytes(relative: &str, bytes: &[u8]) -> bool {
+    let ext = Path::new(relative)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        Some("webp") => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
 /// Validate that a logo file exists under `root` and is within size limits.
 pub fn validate_logo_file(root: &Path, relative: &str) -> PluginResult<()> {
-    validate_logo_path(relative)?;
-    let path = root.join(relative);
-    let meta = fs::metadata(&path)
+    use std::io::Read;
+    let trimmed = relative.trim();
+    validate_logo_path(trimmed)?;
+    let path = crate::plugins::installer::package::safe_join_existing(root, trimmed)
         .map_err(|_| PluginError::InvalidManifest(format!("logo file missing: {relative}")))?;
-    if !meta.is_file() {
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|_| PluginError::InvalidManifest(format!("logo file missing: {relative}")))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(PluginError::InvalidManifest(format!(
             "logo is not a file: {relative}"
         )));
@@ -59,6 +75,17 @@ pub fn validate_logo_file(root: &Path, relative: &str) -> PluginResult<()> {
         return Err(PluginError::InvalidManifest(format!(
             "logo exceeds {MAX_LOGO_BYTES} bytes"
         )));
+    }
+    let mut header = [0u8; 12];
+    let mut file = fs::File::open(&path)
+        .map_err(|_| PluginError::InvalidManifest(format!("logo file missing: {relative}")))?;
+    let read = file
+        .read(&mut header)
+        .map_err(|_| PluginError::InvalidManifest(format!("logo file unreadable: {relative}")))?;
+    if !has_valid_logo_magic_bytes(trimmed, &header[..read]) {
+        return Err(PluginError::InvalidManifest(
+            "logo content does not match PNG or WebP signature".into(),
+        ));
     }
     Ok(())
 }
@@ -129,7 +156,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let assets = dir.path().join("assets");
         fs::create_dir_all(&assets).expect("mkdir");
-        fs::write(assets.join("logo.png"), b"fake-png").expect("write");
+        fs::write(assets.join("logo.png"), b"\x89PNG\r\n\x1a\nfake-png").expect("write");
         validate_logo_file(dir.path(), "assets/logo.png").expect("ok");
     }
 }

@@ -86,6 +86,7 @@ describe("profile dialog", () => {
       i18n.t("profile.routeTabDirect"),
       i18n.t("profile.routeTabJumpHost"),
       i18n.t("profile.routeTabBastion"),
+      i18n.t("profile.routeTabBaota"),
     ]);
     expect(triggers[0].getAttribute("data-state")).toBe("active");
     expect(document.body.querySelector<HTMLButtonElement>("#profile-group")?.getAttribute("role")).toBe("combobox");

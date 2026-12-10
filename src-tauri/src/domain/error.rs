@@ -31,6 +31,18 @@ pub enum AppError {
     BastionAwaitingUser,
     #[error("bastion permission denied")]
     BastionPermissionDenied,
+    #[error("Baota panel authentication was cancelled")]
+    BaotaAuthCancelled,
+    #[error("Baota panel session expired; please sign in again")]
+    BaotaAuthExpired,
+    #[error("Baota panel security token could not be extracted")]
+    BaotaTokenUnavailable,
+    #[error("Baota panel HTTPS certificate is untrusted")]
+    BaotaTlsUntrusted,
+    #[error("Baota panel HTTPS certificate changed")]
+    BaotaTlsChanged,
+    #[error("Baota panel WebSSH login is not supported on this platform")]
+    BaotaUnsupportedPlatform,
     #[error("external helper binary is missing")]
     HelperMissing,
     #[error("external helper version is incompatible")]
@@ -301,6 +313,12 @@ impl AppError {
             Self::BastionAuthFailed => "BASTION_AUTH_FAILED",
             Self::BastionAwaitingUser => "BASTION_AWAITING_USER",
             Self::BastionPermissionDenied => "BASTION_PERMISSION_DENIED",
+            Self::BaotaAuthCancelled => "BAOTA_AUTH_CANCELLED",
+            Self::BaotaAuthExpired => "BAOTA_AUTH_EXPIRED",
+            Self::BaotaTokenUnavailable => "BAOTA_TOKEN_UNAVAILABLE",
+            Self::BaotaTlsUntrusted => "BAOTA_TLS_UNTRUSTED",
+            Self::BaotaTlsChanged => "BAOTA_TLS_CHANGED",
+            Self::BaotaUnsupportedPlatform => "BAOTA_UNSUPPORTED_PLATFORM",
             Self::HelperMissing => "HELPER_MISSING",
             Self::HelperVersionMismatch => "HELPER_VERSION_MISMATCH",
             Self::HelperProxyFailed => "HELPER_PROXY_FAILED",

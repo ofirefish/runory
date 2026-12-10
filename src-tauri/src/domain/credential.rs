@@ -22,6 +22,8 @@ pub enum CredentialKind {
     BastionAccessKey,
     /// Optional target SSH password when overriding Boundary-brokered credentials.
     BastionTargetPassword,
+    /// Optional Baota panel login password used only for same-origin form autofill.
+    BaotaPanelPassword,
 }
 
 #[derive(Deserialize)]

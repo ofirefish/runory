@@ -82,17 +82,27 @@ impl WorkflowAction for ChangesetCheckpointAction {
         .await?;
         let (sessions, session_id) = require_session(ctx, self.id())?;
 
-        // Resolve symlink target without following into a shell-injected path.
+        // Resolve existing symlink target cleanly (`readlink -e` fails if target does not exist,
+        // preventing first-deploy non-existent paths from echoing `current_link` as itself).
         let command = dynamic_program(
             "readlink".into(),
-            vec!["-f".into(), "--".into(), parsed.current_link.clone()],
+            vec!["-e".into(), "--".into(), parsed.current_link.clone()],
         )?;
         let result = sessions
             .exec(session_id, command)
             .await
             .map_err(|err| PluginError::RemoteExecution(format!("{err:?}")))?;
 
-        let previous_target = result.stdout.trim().to_owned();
+        let raw_target = if result.exit_code == 0 {
+            result.stdout.trim().to_owned()
+        } else {
+            String::new()
+        };
+        let previous_target = if raw_target == parsed.current_link {
+            String::new()
+        } else {
+            raw_target
+        };
         let previous_release_id = previous_target.rsplit('/').next().unwrap_or("").to_owned();
 
         Ok(ActionResult::outputs_only(json!({

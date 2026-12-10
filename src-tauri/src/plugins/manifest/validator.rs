@@ -27,9 +27,11 @@ pub fn validate_manifest(manifest: &PluginManifest) -> PluginResult<()> {
             "version must be valid semver".into(),
         ));
     }
-    if manifest.publisher.id.trim().is_empty() {
+    if manifest.publisher.id.trim().is_empty()
+        || crate::plugins::signing::keys::validate_publisher_id(&manifest.publisher.id).is_err()
+    {
         return Err(PluginError::InvalidManifest(
-            "publisher.id must be non-empty".into(),
+            "publisher.id must be a valid publisher identifier".into(),
         ));
     }
     if manifest.publisher.name.trim().is_empty() {
@@ -148,29 +150,40 @@ pub fn validate_manifest(manifest: &PluginManifest) -> PluginResult<()> {
 }
 
 pub fn validate_package_relative_path(raw: &str, field: &str) -> PluginResult<()> {
-    let path = Path::new(raw);
-    if raw.trim().is_empty() {
+    if raw.trim().is_empty() || raw != raw.trim() {
         return Err(PluginError::InvalidManifest(format!(
             "{field} path must be non-empty"
         )));
     }
+    if raw.contains('\0')
+        || raw.contains('\\')
+        || raw.contains("://")
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return Err(PluginError::InvalidManifest(format!(
+            "{field} path is invalid"
+        )));
+    }
+    let path = Path::new(raw);
     if path.is_absolute() {
         return Err(PluginError::InvalidManifest(format!(
             "{field} path must be package-relative"
         )));
     }
+    if raw
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == ".." || part.ends_with('.') || part.ends_with(' '))
+    {
+        return Err(PluginError::InvalidManifest(format!(
+            "{field} path escapes plugin package"
+        )));
+    }
     for component in path.components() {
         match component {
-            Component::Normal(part) => {
-                let text = part.to_string_lossy();
-                if text.contains('\0') {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "{field} path is invalid"
-                    )));
-                }
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+            Component::Normal(_) => {}
+            Component::CurDir | Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(PluginError::InvalidManifest(format!(
                     "{field} path escapes plugin package"
                 )));
@@ -189,6 +202,17 @@ pub fn plugin_id_valid(id: &str) -> bool {
         return false;
     };
     if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return false;
+    }
+    if id.ends_with('.') || id.ends_with('-') || id.contains("..") {
+        return false;
+    }
+    let base = id.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((base.starts_with("COM") || base.starts_with("LPT"))
+            && base.len() == 4
+            && matches!(base.as_bytes()[3], b'1'..=b'9'))
+    {
         return false;
     }
     rest.iter().all(|byte| {

@@ -27,7 +27,7 @@ export function AppUpdatePanel() {
     {phase === "busy" && <p className="mt-3 text-xs text-amber-600" role="alert">{t("settings.update.activeSessions")}</p>}
     {phase === "error" && <p className="mt-3 text-xs text-red-500" role="alert">{t(`errors.${errorCode ?? "UNKNOWN"}`, { defaultValue: t("errors.UNKNOWN") })}</p>}
     <div className="mt-3 flex flex-wrap gap-2">
-      {configured && !update && <Button size="sm" variant="secondary" disabled={busy} onClick={() => void check(false)}><RefreshCw size={14} />{t(phase === "checking" ? "settings.update.checking" : "settings.update.check")}</Button>}
+      {configured && !update && phase !== "error" && <Button size="sm" variant="secondary" disabled={busy} onClick={() => void check(false)}><RefreshCw size={14} />{t(phase === "checking" ? "settings.update.checking" : "settings.update.check")}</Button>}
       {configured && update && phase === "available" && <Button size="sm" onClick={() => void download()}><Download size={14} />{t("settings.update.download")}</Button>}
       {update && phase === "ready" && <Button size="sm" onClick={() => void install(false)}><RotateCw size={14} />{t("settings.update.install")}</Button>}
       {update && phase === "busy" && <Button size="sm" variant="danger" onClick={() => void install(true)}><RotateCw size={14} />{t("settings.update.installAnyway")}</Button>}

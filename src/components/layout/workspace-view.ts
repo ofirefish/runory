@@ -1,4 +1,4 @@
-const workspaceViews = ["terminal", "files", "dashboard", "operations", "deployment"] as const;
+const workspaceViews = ["terminal", "baota", "files", "dashboard", "operations", "deployment"] as const;
 
 export type WorkspaceView = typeof workspaceViews[number];
 

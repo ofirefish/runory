@@ -17,17 +17,31 @@ pub fn native_tool_for_planned_change(change: &PlannedChange) -> Option<NativeTo
         PlannedChange::RemoteCommand {
             executable,
             args,
-            privilege: _,
-        } => map_remote_command(executable, args),
+            privilege,
+        } => map_remote_command(executable, args, *privilege),
     }
 }
 
-fn map_remote_command(executable: &str, args: &[String]) -> Option<NativeToolName> {
-    let exe = executable.to_ascii_lowercase();
+fn normalized_exe(executable: &str) -> String {
+    let lower = executable.trim().to_ascii_lowercase();
+    lower.rsplit('/').next().unwrap_or(lower.as_str()).to_owned()
+}
+
+fn is_pure_version_flag(args: &[String]) -> bool {
+    args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V")
+}
+
+fn map_remote_command(
+    executable: &str,
+    args: &[String],
+    privilege: PrivilegeMode,
+) -> Option<NativeToolName> {
+    let exe = normalized_exe(executable);
+    let is_sudo = matches!(privilege, PrivilegeMode::Sudo);
     match exe.as_str() {
         "nginx" if args.iter().any(|a| a == "-t" || a == "-T") => Some(NativeToolName::NginxTest),
         "nginx" if args.iter().any(|a| a == "-s") => Some(NativeToolName::NginxReload),
-        "nginx" if args.iter().any(|a| a == "-v" || a == "-V") => {
+        "nginx" if args.len() == 1 && matches!(args[0].as_str(), "-v" | "-V" | "--version") => {
             Some(NativeToolName::TerminalExecReadonly)
         }
         "systemctl" => {
@@ -43,43 +57,41 @@ fn map_remote_command(executable: &str, args: &[String]) -> Option<NativeToolNam
                 _ => None,
             }
         }
-        "git" => match args.first().map(|s| s.as_str()) {
-            Some("--version" | "rev-parse" | "status" | "log" | "show") => {
+        "git" if !is_sudo && !args.iter().any(|a| a == "-c") => {
+            match args.first().map(|s| s.as_str()) {
+                Some("--version") if args.len() == 1 => Some(NativeToolName::TerminalExecReadonly),
+                Some("rev-parse" | "status" | "log" | "show") => {
+                    Some(NativeToolName::TerminalExecReadonly)
+                }
+                _ => None,
+            }
+        }
+        "docker" if !is_sudo => match args.first().map(|s| s.as_str()) {
+            Some("ps" | "images" | "inspect" | "logs" | "version" | "info") => {
+                Some(NativeToolName::TerminalExecReadonly)
+            }
+            Some("--version" | "-v") if args.len() == 1 => {
                 Some(NativeToolName::TerminalExecReadonly)
             }
             _ => None,
         },
-        "python" | "python3" | "pip" | "pip3" => {
-            if args.iter().any(|a| a == "--version" || a == "-V")
-                || args.first().map(|s| s.as_str()) == Some("--version")
-            {
+        "python" | "python3" | "pip" | "pip3" if !is_sudo => {
+            if is_pure_version_flag(args) || is_manage_py_check(args) {
                 Some(NativeToolName::TerminalExecReadonly)
-            } else if is_manage_py_check(args) {
+            } else {
+                None
+            }
+        }
+        exe if !is_sudo && exe.starts_with("python") => {
+            if is_pure_version_flag(args) || is_manage_py_check(args) {
                 Some(NativeToolName::TerminalExecReadonly)
             } else {
                 None
             }
         }
         "uname" | "whoami" | "id" | "hostname" | "pwd" | "date" | "uptime" | "true" | "false"
-        | "echo" | "cat" | "ls" | "which" | "journalctl" | "curl" | "nc" => {
+        | "echo" | "cat" | "ls" | "which" | "journalctl" if !is_sudo => {
             Some(NativeToolName::TerminalExecReadonly)
-        }
-        path if path.contains("/python")
-            || path.ends_with("python3")
-            || path.ends_with("python") =>
-        {
-            if is_manage_py_check(args) || args.iter().any(|a| a == "--version") {
-                Some(NativeToolName::TerminalExecReadonly)
-            } else {
-                None
-            }
-        }
-        exe if exe.starts_with("python") => {
-            if args.iter().any(|a| a == "--version" || a == "-V") || is_manage_py_check(args) {
-                Some(NativeToolName::TerminalExecReadonly)
-            } else {
-                None
-            }
         }
         _ => None,
     }
@@ -113,7 +125,7 @@ pub fn planned_change_is_mutating(change: &PlannedChange) -> bool {
             executable,
             args,
             privilege,
-        } => match map_remote_command(executable, args) {
+        } => match map_remote_command(executable, args, *privilege) {
             Some(
                 NativeToolName::NginxTest
                 | NativeToolName::TerminalExecReadonly
@@ -122,9 +134,10 @@ pub fn planned_change_is_mutating(change: &PlannedChange) -> bool {
             ) => false,
             Some(_) => true,
             None => {
+                // Fail-closed: only pure static probes without sudo are non-mutating.
                 matches!(privilege, PrivilegeMode::Sudo)
                     || !matches!(
-                        executable.to_ascii_lowercase().as_str(),
+                        normalized_exe(executable).as_str(),
                         "uname"
                             | "whoami"
                             | "id"
@@ -140,13 +153,7 @@ pub fn planned_change_is_mutating(change: &PlannedChange) -> bool {
                             | "which"
                             | "printf"
                             | "test"
-                            | "command"
-                            | "python3"
-                            | "python"
-                            | "git"
-                            | "pip"
-                            | "pip3"
-                    ) && !executable.to_ascii_lowercase().starts_with("python")
+                    )
             }
         },
     }
@@ -183,6 +190,7 @@ pub fn require_tool_policy_for_change(
                     || is_plugin_managed_python_path(executable, args)
                     || is_plugin_managed_git(executable, args)
                     || is_plugin_managed_python_setup(executable, args)
+                    || is_plugin_managed_docker(executable, args)
                 {
                     return Ok(());
                 }
@@ -221,10 +229,22 @@ fn is_plugin_managed_systemctl(executable: &str, args: &[String]) -> bool {
 }
 
 fn is_plugin_managed_git(executable: &str, args: &[String]) -> bool {
-    executable.to_ascii_lowercase() == "git"
+    if normalized_exe(executable) != "git" || args.iter().any(|a| a == "-c") {
+        return false;
+    }
+    let subcmd = if args.first().map(|s| s.as_str()) == Some("-C") {
+        args.get(2).map(|s| s.as_str())
+    } else {
+        args.first().map(|s| s.as_str())
+    };
+    matches!(subcmd, Some("clone" | "fetch" | "checkout" | "pull"))
+}
+
+fn is_plugin_managed_docker(executable: &str, args: &[String]) -> bool {
+    normalized_exe(executable) == "docker"
         && matches!(
             args.first().map(|s| s.as_str()),
-            Some("clone" | "fetch" | "checkout" | "pull")
+            Some("start" | "stop" | "restart" | "pull")
         )
 }
 

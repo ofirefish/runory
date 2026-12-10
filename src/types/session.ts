@@ -54,7 +54,8 @@ export type CredentialKind =
   | "llm-api-key"
   | "bastion-token"
   | "bastion-access-key"
-  | "bastion-target-password";
+  | "bastion-target-password"
+  | "baota-panel-password";
 
 export type CredentialStatus = {
   vaultInitialized: boolean;

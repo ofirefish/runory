@@ -116,10 +116,8 @@ impl WorkflowAction for SshCommandAction {
             &parsed.env,
         )?;
 
-        let result = sessions
-            .exec(session_id, command)
-            .await
-            .map_err(|err| PluginError::RemoteExecution(format!("{err:?}")))?;
+        let result =
+            super::util::exec_with_cancellation(ctx, &sessions, session_id, command).await?;
 
         Ok(ActionResult {
             outputs: json!({
@@ -144,14 +142,18 @@ pub fn classify_ssh_command_risk(
     args: &[String],
     privilege: PrivilegeMode,
 ) -> RiskLevel {
-    let exe = executable.to_ascii_lowercase();
+    let exe_full = executable.trim().to_ascii_lowercase();
+    let exe = exe_full.rsplit('/').next().unwrap_or(exe_full.as_str());
     let joined = args
         .iter()
         .map(|a| a.to_ascii_lowercase())
         .collect::<Vec<_>>()
         .join(" ");
 
-    let destructive = ["rm", "mkfs", "dd", "userdel", "passwd", "wipefs", "shred"];
+    let destructive = [
+        "rm", "mkfs", "dd", "userdel", "passwd", "wipefs", "shred", "shutdown", "reboot",
+        "poweroff", "halt",
+    ];
     let network_fw = ["iptables", "nft", "nftables", "ufw"];
     let package_mgr = ["apt", "apt-get", "dnf", "yum", "pacman", "zypper", "apk"];
     let readonly = [
@@ -170,20 +172,16 @@ pub fn classify_ssh_command_risk(
         "false",
         "test",
         "which",
-        "command",
-        "python3",
-        "python",
-        "git",
-        "pip",
-        "pip3",
         "journalctl",
-        "curl",
-        "nc",
     ];
 
-    let version_probe = args
-        .iter()
-        .any(|a| matches!(a.as_str(), "--version" | "-V" | "-v" | "--help" | "-h"));
+    // Only treat pure single-flag version/help probes as read-only so
+    // `python3 -c "<payload>" --version` cannot downgrade risk to R0.
+    let pure_version_probe = args.len() == 1
+        && matches!(
+            args[0].as_str(),
+            "--version" | "-V" | "-v" | "--help" | "-h"
+        );
 
     let mut risk = if destructive.iter().any(|d| exe == *d)
         || joined.contains("mkfs")
@@ -202,19 +200,12 @@ pub fn classify_ssh_command_risk(
     {
         RiskLevel::R3
     } else if exe == "systemctl" {
-        if args
-            .iter()
-            .any(|a| a == "restart" || a == "stop" || a == "disable")
-        {
-            RiskLevel::R3
-        } else if args
-            .iter()
-            .any(|a| a == "reload" || a == "start" || a == "enable")
-        {
-            RiskLevel::R2
-        } else {
-            // status / show / is-active / cat / --version
-            RiskLevel::R0
+        match args.first().map(|s| s.as_str()) {
+            Some("poweroff" | "reboot" | "halt" | "mask") => RiskLevel::R4,
+            Some("restart" | "stop" | "disable") => RiskLevel::R3,
+            Some("reload" | "start" | "enable" | "daemon-reload") => RiskLevel::R2,
+            Some("status" | "show" | "is-active" | "cat" | "--version") => RiskLevel::R0,
+            _ => RiskLevel::R3,
         }
     } else if exe == "mkdir" || exe == "touch" || exe == "cp" || exe == "mv" || exe == "chmod" {
         RiskLevel::R1
@@ -230,20 +221,45 @@ pub fn classify_ssh_command_risk(
             RiskLevel::R3
         }
     } else if exe == "docker" {
-        classify_docker_risk(args, version_probe)
-    } else if version_probe
+        classify_docker_risk(args, pure_version_probe)
+    } else if exe == "git" {
+        if pure_version_probe
+            || (!args.iter().any(|a| a == "-c")
+                && matches!(
+                    args.first().map(|s| s.as_str()),
+                    Some("rev-parse" | "status" | "log" | "show")
+                ))
+        {
+            RiskLevel::R0
+        } else {
+            RiskLevel::R2
+        }
+    } else if pure_version_probe
         && (readonly.iter().any(|d| exe == *d)
             || exe.starts_with("python")
-            || exe == "git"
-            || exe == "nginx")
+            || matches!(exe, "pip" | "pip3" | "nginx"))
     {
         RiskLevel::R0
-    } else if readonly.iter().any(|d| exe == *d) || exe.starts_with("python") {
+    } else if readonly.iter().any(|d| exe == *d) {
         RiskLevel::R0
     } else {
-        // Unknown command: conservative.
+        // Unknown or interpreter command: fail closed.
         RiskLevel::R3
     };
+
+    // Cross-check with Agent V3 fail-closed POSIX Shell AST classifier so
+    // destructive commands can never be downgraded below R4.
+    let reconstructed = std::iter::once(executable)
+        .chain(args.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ast = crate::agent::shell_ast::classify_shell_command(&reconstructed);
+    if matches!(
+        ast.tier,
+        crate::agent::shell_ast::ShellRiskTier::L3DestructiveCritical
+    ) {
+        risk = RiskLevel::R4;
+    }
 
     if matches!(privilege, PrivilegeMode::Sudo) {
         risk = risk.max(RiskLevel::R2);
@@ -319,30 +335,33 @@ pub fn build_remote_command(
     }
 
     let mut script = String::new();
-    for (key, value) in env {
-        if !is_safe_env_key(key) {
-            return Err(PluginError::WorkflowValidation(format!(
-                "unsafe env key: {key}"
-            )));
-        }
-        match value {
-            EnvValue::Literal(v) | EnvValue::Value { value: v } => {
-                script.push_str(&format!("{}={} ", key, shell_quote(v)?));
-            }
-            EnvValue::SecretRef { .. } => {
-                return Err(PluginError::WorkflowValidation(
-                    "secretRef env values are not resolved in V1 ssh.command".into(),
-                ));
-            }
-        }
-    }
-
     if let Some(dir) = cwd {
         script.push_str(&format!("cd {} && ", shell_quote(dir)?));
     }
 
     if matches!(privilege, PrivilegeMode::Sudo) {
         script.push_str("sudo -- ");
+    }
+
+    if !env.is_empty() {
+        script.push_str("env ");
+        for (key, value) in env {
+            if !is_safe_env_key(key) {
+                return Err(PluginError::WorkflowValidation(format!(
+                    "unsafe env key: {key}"
+                )));
+            }
+            match value {
+                EnvValue::Literal(v) | EnvValue::Value { value: v } => {
+                    script.push_str(&format!("{}={} ", key, shell_quote(v)?));
+                }
+                EnvValue::SecretRef { .. } => {
+                    return Err(PluginError::WorkflowValidation(
+                        "secretRef env values are not resolved in V1 ssh.command".into(),
+                    ));
+                }
+            }
+        }
     }
 
     script.push_str(&shell_quote(executable)?);
@@ -376,10 +395,12 @@ fn is_safe_program(program: &str) -> bool {
 }
 
 fn is_safe_env_key(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_uppercase() || first == b'_')
+        && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
 fn shell_quote(value: &str) -> PluginResult<String> {

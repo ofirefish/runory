@@ -100,10 +100,8 @@ impl WorkflowAction for DatabaseMigrationAction {
             )?
         };
 
-        let result = sessions
-            .exec(session_id, command)
-            .await
-            .map_err(|err| PluginError::RemoteExecution(format!("{err:?}")))?;
+        let result =
+            super::util::exec_with_cancellation(ctx, &sessions, session_id, command).await?;
         if result.exit_code != 0 {
             return Err(PluginError::RemoteExecution(format!(
                 "database migration failed with exit {}",
@@ -134,6 +132,37 @@ fn validate_migration(parsed: &MigrationInput) -> PluginResult<()> {
         return Err(PluginError::WorkflowValidation(
             "migration executable must not contain ..".into(),
         ));
+    }
+    let exe_lower = parsed.executable.trim().to_ascii_lowercase();
+    let exe_base = exe_lower.rsplit('/').next().unwrap_or(exe_lower.as_str());
+    let forbidden_exes = [
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "ash",
+        "fish",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "rm",
+        "mkfs",
+        "dd",
+        "shred",
+        "wipefs",
+        "iptables",
+        "nft",
+        "ufw",
+        "userdel",
+        "passwd",
+        "curl",
+        "wget",
+        "nc",
+        "ncat",
+    ];
+    if forbidden_exes.contains(&exe_base) {
+        return Err(PluginError::PolicyDenied);
     }
     if let Some(cwd) = &parsed.cwd {
         validate_remote_path(cwd)?;

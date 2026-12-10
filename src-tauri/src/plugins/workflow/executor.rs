@@ -18,7 +18,7 @@ use super::validator::validate_workflow;
 use crate::agentic::ChangeSetService;
 use crate::domain::SessionId;
 use crate::plugins::api::{WorkflowPlanRequest, WorkflowRunDto, WorkflowStepStatusDto};
-use crate::plugins::audit::integration::{log_plugin_audit, log_plugin_audit_with_host};
+use crate::plugins::audit::integration::log_plugin_audit_with_host;
 use crate::plugins::changeset::{
     draft_plugin_changeset, enforce_changeset_mappability, plugin_plan_to_changeset_summary,
 };
@@ -71,6 +71,7 @@ struct StoredPlan {
 pub struct WorkflowExecutor {
     registry: Arc<PluginRegistryService>,
     sessions: Arc<ServerSessionManager>,
+    bastion: Option<Arc<crate::connection::BastionSessionBridge>>,
     actions: Arc<ActionRegistry>,
     change_sets: Option<ChangeSetService>,
     policies: Option<AgentPolicyService>,
@@ -130,6 +131,7 @@ impl WorkflowExecutor {
         Self {
             registry,
             sessions,
+            bastion: None,
             actions,
             change_sets,
             policies,
@@ -138,6 +140,11 @@ impl WorkflowExecutor {
             run_tokens: Mutex::new(HashMap::new()),
             polled_events: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn with_bastion(mut self, bastion: Arc<crate::connection::BastionSessionBridge>) -> Self {
+        self.bastion = Some(bastion);
+        self
     }
 
     /// Process-memory secret binding store for Core IPC.
@@ -165,7 +172,12 @@ impl WorkflowExecutor {
             .ok_or_else(|| PluginError::WorkflowNotFound(workflow_id.to_owned()))?;
         let definition = load_workflow_file(Path::new(&record.install_path), &contrib.file)?;
         let input_schema = if let Some(schema_path) = &contrib.input_schema {
-            let bytes = std::fs::read(Path::new(&record.install_path).join(schema_path))
+            let safe_schema_path = crate::plugins::installer::package::safe_join_existing(
+                Path::new(&record.install_path),
+                schema_path,
+            )
+            .map_err(|_| PluginError::WorkflowNotFound(schema_path.clone()))?;
+            let bytes = std::fs::read(&safe_schema_path)
                 .map_err(|_| PluginError::WorkflowNotFound(schema_path.clone()))?;
             serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
         } else {
@@ -180,10 +192,19 @@ impl WorkflowExecutor {
         }))
     }
 
-    pub async fn plan(&self, mut request: WorkflowPlanRequest) -> PluginResult<WorkflowPlan> {
+    pub async fn plan(&self, request: WorkflowPlanRequest) -> PluginResult<WorkflowPlan> {
+        self.plan_with_policy_target(request, None).await
+    }
+
+    pub async fn plan_with_policy_target(
+        &self,
+        mut request: WorkflowPlanRequest,
+        policy_target: Option<crate::policy::PolicyTarget>,
+    ) -> PluginResult<WorkflowPlan> {
         if let Some(session_id) = parse_session_id(request.session_id.as_deref())? {
-            let profile = self
-                .sessions
+            use crate::agent::transport::{SessionTransport, UnifiedSessionTransport};
+            let transport = UnifiedSessionTransport::new(&self.sessions, self.bastion.as_deref());
+            let profile = transport
                 .profile_id(session_id)
                 .await
                 .map_err(|_| PluginError::PolicyDenied)?
@@ -224,6 +245,7 @@ impl WorkflowExecutor {
             host_version: None,
             session_id,
             sessions: Some(Arc::clone(&self.sessions)),
+            bastion: self.bastion.clone(),
             permission_service: self.registry.permissions(),
             plugin_root: Some(PathBuf::from(&record.install_path)),
             secret_resolver: self.shared_secret_resolver(),
@@ -254,13 +276,18 @@ impl WorkflowExecutor {
                         .as_deref()
                         .and_then(|id| Uuid::parse_str(id).ok())
                         .unwrap_or(session_uuid);
+                    let target = policy_target.unwrap_or(crate::policy::PolicyTarget {
+                        server_id,
+                        group_id: None,
+                        environment: None,
+                    });
                     let drafted = draft_plugin_changeset(
                         &plan,
                         &mapping,
                         changes,
                         policies,
                         session_uuid,
-                        server_id,
+                        target,
                     )
                     .await?;
                     summary.change_set_id = Some(drafted.id.to_string());
@@ -278,8 +305,13 @@ impl WorkflowExecutor {
 
         plan.changeset = Some(summary);
 
-        let plan_json = serde_json::to_string(&plan).unwrap_or_else(|_| "{}".into());
-        let inputs_json = serde_json::to_string(&request.inputs).unwrap_or_else(|_| "{}".into());
+        let plan_json = serde_json::to_value(&plan)
+            .map(|v| crate::plugins::workflow::actions::redact_json_secrets(v).to_string())
+            .unwrap_or_else(|_| "{}".into());
+        // Never persist raw user inputs (which may include literal secrets/env) to plugins.db.
+        let sanitized_inputs =
+            crate::plugins::workflow::actions::redact_json_secrets(request.inputs.clone());
+        let inputs_json = serde_json::to_string(&sanitized_inputs).unwrap_or_else(|_| "{}".into());
         self.registry.repository().insert_run(
             &plan.id,
             &record.id,
@@ -292,20 +324,37 @@ impl WorkflowExecutor {
             &inputs_json,
         )?;
 
-        self.plans.lock().await.insert(
-            plan.id.clone(),
-            StoredPlan {
-                plan: plan.clone(),
-                definition,
-                request,
-                plugin_root: PathBuf::from(&record.install_path),
-                plugin_version: record.version,
-                changeset_covered_steps: covered,
-                bound_change_set,
-            },
-        );
+        {
+            let mut plans_guard = self.plans.lock().await;
+            if plans_guard.len() >= 64 {
+                if let Some(evict_key) = plans_guard.keys().next().cloned() {
+                    plans_guard.remove(&evict_key);
+                }
+            }
+            plans_guard.insert(
+                plan.id.clone(),
+                StoredPlan {
+                    plan: plan.clone(),
+                    definition,
+                    request,
+                    plugin_root: PathBuf::from(&record.install_path),
+                    plugin_version: record.version,
+                    changeset_covered_steps: covered,
+                    bound_change_set,
+                },
+            );
+        }
 
         Ok(plan)
+    }
+
+    /// Peek the target host/session binding for a pending plan so command-layer
+    /// CloudPolicy authorization can run before consuming the plan.
+    pub async fn peek_plan_target(&self, plan_id: &str) -> Option<(Option<String>, Option<String>)> {
+        let guard = self.plans.lock().await;
+        guard
+            .get(plan_id)
+            .map(|stored| (stored.request.host_id.clone(), stored.request.session_id.clone()))
     }
 
     pub async fn execute(
@@ -338,12 +387,6 @@ impl WorkflowExecutor {
             return Err(PluginError::PolicyDenied);
         }
 
-        // Approve + execute bound ChangeSet before remaining plugin steps.
-        if let Some((change_set_id, version)) = stored.bound_change_set {
-            self.execute_bound_changeset(change_set_id, version, app.as_ref())
-                .await?;
-        }
-
         let run_id = Uuid::new_v4().to_string();
         let cancellation = CancellationToken::new();
         self.run_tokens
@@ -364,6 +407,7 @@ impl WorkflowExecutor {
             host_version: None,
             session_id,
             sessions: Some(Arc::clone(&self.sessions)),
+            bastion: self.bastion.clone(),
             permission_service: self.registry.permissions(),
             plugin_root: Some(stored.plugin_root.clone()),
             secret_resolver: self.shared_secret_resolver(),
@@ -379,6 +423,7 @@ impl WorkflowExecutor {
                 stored.request.inputs.clone(),
                 app,
                 &stored.changeset_covered_steps,
+                stored.bound_change_set,
             )
             .await;
 
@@ -508,6 +553,7 @@ impl WorkflowExecutor {
         inputs: serde_json::Value,
         app: Option<tauri::AppHandle>,
         changeset_covered_steps: &[String],
+        bound_change_set: Option<(Uuid, u64)>,
     ) -> PluginResult<WorkflowRunDto> {
         let run_id = action_ctx.run_id.clone();
         let mut context = WorkflowContext::new(
@@ -548,8 +594,12 @@ impl WorkflowExecutor {
             error_code: None,
         };
 
-        let plan_json = serde_json::to_string(plan).ok();
-        let inputs_json = serde_json::to_string(&context.inputs).unwrap_or_else(|_| "{}".into());
+        let plan_json = serde_json::to_value(plan)
+            .ok()
+            .map(|v| crate::plugins::workflow::actions::redact_json_secrets(v).to_string());
+        let sanitized_inputs =
+            crate::plugins::workflow::actions::redact_json_secrets(context.inputs.clone());
+        let inputs_json = serde_json::to_string(&sanitized_inputs).unwrap_or_else(|_| "{}".into());
         self.registry.repository().insert_run(
             &run_id,
             &run.plugin_id,
@@ -562,6 +612,7 @@ impl WorkflowExecutor {
             &inputs_json,
         )?;
 
+        let mut step_row_ids = Vec::with_capacity(run.steps.len());
         for step in &run.steps {
             let risk = plan
                 .steps
@@ -569,15 +620,18 @@ impl WorkflowExecutor {
                 .find(|p| p.step_id == step.step_id)
                 .map(|p| format!("{:?}", p.plan.risk))
                 .unwrap_or_else(|| "R0".into());
+            let row_id = Uuid::new_v4().to_string();
             let _ = self.registry.repository().insert_step(
-                &Uuid::new_v4().to_string(),
+                &row_id,
                 &run_id,
                 &step.step_id,
                 &step.action_id,
                 WorkflowStepState::Pending.as_str(),
                 &risk,
             );
+            step_row_ids.push(row_id);
         }
+        let mut bound_changeset_executed = false;
 
         self.emit(
             &app,
@@ -620,6 +674,15 @@ impl WorkflowExecutor {
                     },
                 )
                 .await;
+                log_plugin_audit_with_host(
+                    &action_ctx.plugin_id,
+                    &action_ctx.plugin_version,
+                    Some(&definition.metadata.id),
+                    Some(&run_id),
+                    Some(&step.id),
+                    action_ctx.host_id.as_deref(),
+                    "workflow.cancelled",
+                );
                 return Ok(to_dto(&run));
             }
 
@@ -637,6 +700,16 @@ impl WorkflowExecutor {
 
             if !should_run {
                 run.steps[idx].state = WorkflowStepState::Skipped;
+                let _ = self.registry.repository().update_step(
+                    &step_row_ids[idx],
+                    WorkflowStepState::Skipped.as_str(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    true,
+                );
                 self.emit(
                     &app,
                     WorkflowEvent::StepCompleted {
@@ -649,10 +722,28 @@ impl WorkflowExecutor {
                 continue;
             }
 
-            // Mutating steps already committed via ChangeSetService.
+            // Execute bound ChangeSet in workflow step order when the first
+            // ChangeSet-covered step is actually reached (and its condition passed).
             if changeset_covered_steps.iter().any(|id| id == &step.id) {
+                if !bound_changeset_executed {
+                    if let Some((change_set_id, version)) = bound_change_set {
+                        self.execute_bound_changeset(change_set_id, version, app.as_ref())
+                            .await?;
+                        bound_changeset_executed = true;
+                    }
+                }
                 run.steps[idx].state = WorkflowStepState::Succeeded;
                 run.steps[idx].summary = Some("executed via ChangeSet".into());
+                let _ = self.registry.repository().update_step(
+                    &step_row_ids[idx],
+                    WorkflowStepState::Succeeded.as_str(),
+                    Some(0),
+                    None,
+                    None,
+                    None,
+                    true,
+                    true,
+                );
                 self.emit(
                     &app,
                     WorkflowEvent::StepCompleted {
@@ -684,20 +775,39 @@ impl WorkflowExecutor {
                 &context.step_outputs,
             )?;
 
+            let planned_step = plan.steps.iter().find(|p| p.step_id == step.id);
+
             let max_attempts = step
                 .retry
                 .as_ref()
                 .map(|r| r.max_attempts.min(5).max(1))
                 .unwrap_or(1);
+            let retry_delay = step
+                .retry
+                .as_ref()
+                .and_then(|r| r.delay.as_deref())
+                .and_then(parse_duration_str);
+            let step_timeout = step.timeout.as_deref().and_then(parse_duration_str);
 
             let mut last_err: Option<PluginError> = None;
             let mut result: Option<ActionResult> = None;
-            for _ in 1..=max_attempts {
+            for attempt in 1..=max_attempts {
+                if attempt > 1 {
+                    if let Some(delay) = retry_delay {
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            _ = action_ctx.cancellation.cancelled() => {
+                                last_err = Some(PluginError::Cancelled);
+                                break;
+                            }
+                        }
+                    }
+                }
                 if action_ctx.cancellation.is_cancelled() {
                     last_err = Some(PluginError::Cancelled);
                     break;
                 }
-                let execution = async {
+                let exec_fut = async {
                     let (current, _) = self.registry.require_enabled(&action_ctx.plugin_id)?;
                     if current.version != action_ctx.plugin_version {
                         return Err(PluginError::PlanStale);
@@ -709,9 +819,38 @@ impl WorkflowExecutor {
                             action_ctx.host_id.as_deref(),
                         )?;
                     }
+                    // Fail-closed runtime re-evaluation for steps whose inputs were
+                    // unresolved at plan time (`{{ steps.* }}`), closing the
+                    // empty-changes ToolPolicy / risk bypass.
+                    if planned_step.is_some_and(|p| p.has_runtime_values) {
+                        let runtime_plan = action.plan(&action_ctx, &resolved_input).await?;
+                        for change in &runtime_plan.changes {
+                            crate::plugins::permissions::tool_policy_bridge::require_tool_policy_for_change(
+                                change, true,
+                            )?;
+                        }
+                        if let Some(p) = planned_step {
+                            if runtime_plan.risk > p.plan.risk
+                                || (runtime_plan.requires_approval && !p.plan.requires_approval)
+                            {
+                                return Err(PluginError::PolicyDenied);
+                            }
+                        }
+                    }
                     action.execute(&action_ctx, &resolved_input).await
-                }
-                .await;
+                };
+                let execution = if let Some(limit) = step_timeout {
+                    match tokio::time::timeout(limit, exec_fut).await {
+                        Ok(res) => res,
+                        Err(_) => Err(PluginError::RemoteExecution(format!(
+                            "step {} timed out after {}ms",
+                            step.id,
+                            limit.as_millis()
+                        ))),
+                    }
+                } else {
+                    exec_fut.await
+                };
                 match execution {
                     Ok(res) => {
                         let res = res.sanitize();
@@ -729,7 +868,7 @@ impl WorkflowExecutor {
                             .await;
                         }
                         let _ = self.registry.repository().update_step(
-                            &step.id,
+                            &step_row_ids[idx],
                             WorkflowStepState::Succeeded.as_str(),
                             res.exit_code,
                             Some(&res.outputs.to_string()),
@@ -761,12 +900,13 @@ impl WorkflowExecutor {
                     },
                 )
                 .await;
-                log_plugin_audit(
+                log_plugin_audit_with_host(
                     &action_ctx.plugin_id,
                     &action_ctx.plugin_version,
                     Some(&definition.metadata.id),
                     Some(&run_id),
                     Some(&step.id),
+                    action_ctx.host_id.as_deref(),
                     "workflow.step.succeeded",
                 );
             } else {
@@ -774,6 +914,16 @@ impl WorkflowExecutor {
                 let code = err.code().to_owned();
                 run.steps[idx].state = WorkflowStepState::Failed;
                 run.steps[idx].error_code = Some(code.clone());
+                let _ = self.registry.repository().update_step(
+                    &step_row_ids[idx],
+                    WorkflowStepState::Failed.as_str(),
+                    None,
+                    None,
+                    None,
+                    Some(&code),
+                    true,
+                    true,
+                );
                 self.emit(
                     &app,
                     WorkflowEvent::StepCompleted {
@@ -783,12 +933,13 @@ impl WorkflowExecutor {
                     },
                 )
                 .await;
-                log_plugin_audit(
+                log_plugin_audit_with_host(
                     &action_ctx.plugin_id,
                     &action_ctx.plugin_version,
                     Some(&definition.metadata.id),
                     Some(&run_id),
                     Some(&step.id),
+                    action_ctx.host_id.as_deref(),
                     "workflow.step.failed",
                 );
 
@@ -815,6 +966,19 @@ impl WorkflowExecutor {
                         },
                     )
                     .await;
+                    log_plugin_audit_with_host(
+                        &action_ctx.plugin_id,
+                        &action_ctx.plugin_version,
+                        Some(&definition.metadata.id),
+                        Some(&run_id),
+                        Some(&step.id),
+                        action_ctx.host_id.as_deref(),
+                        if matches!(run.state, WorkflowRunState::Cancelled) {
+                            "workflow.cancelled"
+                        } else {
+                            "workflow.failed"
+                        },
+                    );
                     return Err(err);
                 }
             }
@@ -850,7 +1014,14 @@ impl WorkflowExecutor {
     }
 
     async fn emit(&self, app: &Option<tauri::AppHandle>, event: WorkflowEvent) {
-        self.polled_events.lock().await.push(event.clone());
+        {
+            let mut events = self.polled_events.lock().await;
+            if events.len() >= 256 {
+                let drain_count = events.len() - 255;
+                events.drain(..drain_count);
+            }
+            events.push(event.clone());
+        }
         if let Some(app) = app {
             use tauri::Emitter;
             let name = match &event {
@@ -865,13 +1036,30 @@ impl WorkflowExecutor {
     }
 }
 
-fn load_workflow_file(plugin_root: &Path, relative: &str) -> PluginResult<WorkflowDefinition> {
-    let path = plugin_root.join(relative);
-    if !path.starts_with(plugin_root) {
-        return Err(PluginError::WorkflowValidation(
-            "workflow path escapes plugin package".into(),
-        ));
+fn parse_duration_str(raw: &str) -> Option<std::time::Duration> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if let Some(ms) = trimmed.strip_suffix("ms") {
+        let n: u64 = ms.trim().parse().ok()?;
+        return Some(std::time::Duration::from_millis(n.clamp(1, 3_600_000)));
     }
+    if let Some(s) = trimmed.strip_suffix('s') {
+        let n: u64 = s.trim().parse().ok()?;
+        return Some(std::time::Duration::from_secs(n.clamp(1, 3600)));
+    }
+    if let Some(m) = trimmed.strip_suffix('m') {
+        let n: u64 = m.trim().parse().ok()?;
+        return Some(std::time::Duration::from_secs((n.saturating_mul(60)).clamp(1, 3600)));
+    }
+    let n: u64 = trimmed.parse().ok()?;
+    Some(std::time::Duration::from_secs(n.clamp(1, 3600)))
+}
+
+fn load_workflow_file(plugin_root: &Path, relative: &str) -> PluginResult<WorkflowDefinition> {
+    let path = crate::plugins::installer::package::safe_join_existing(plugin_root, relative)
+        .map_err(|err| match err {
+            PluginError::NotFound => PluginError::WorkflowNotFound(relative.to_owned()),
+            _ => PluginError::WorkflowValidation("workflow path escapes plugin package".into()),
+        })?;
     let text = std::fs::read_to_string(&path)
         .map_err(|_| PluginError::WorkflowNotFound(relative.to_owned()))?;
     let definition = parse_workflow_yaml(&text)?;
@@ -891,7 +1079,11 @@ fn parse_session_id(raw: Option<&str>) -> PluginResult<Option<SessionId>> {
 
 fn truncate_preview(s: &str, max: usize) -> String {
     if s.len() > max {
-        format!("{}…", &s[..max])
+        let mut end = max;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &s[..end])
     } else {
         s.to_owned()
     }

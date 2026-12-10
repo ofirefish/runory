@@ -1,7 +1,7 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import { open } from "@tauri-apps/plugin-dialog";
 import { AlertCircle, Check, FolderOpen, KeyRound, Loader2 } from "lucide-react";
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
@@ -19,7 +19,8 @@ import { Label } from "../../components/ui/label";
 import { SearchableCombobox } from "../../components/ui/searchable-combobox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../../components/ui/tabs";
-import { forgetPrivateKey, importPrivateKey } from "../../lib/tauri/ssh";
+import { saveBaotaPanelPassword } from "../../lib/tauri/baota";
+import { credentialStatus, forgetPrivateKey, importPrivateKey } from "../../lib/tauri/ssh";
 import { useCatalogStore } from "../../stores/catalog-store";
 import { useSettingsStore } from "../../stores/settings-store";
 import type { ServerProfile } from "../../types/domain";
@@ -32,7 +33,7 @@ const schema = z.object({
   username: z.string().trim().max(255),
   groupId: z.string(),
   authMethod: z.enum(["password", "privateKey"]),
-  routeType: z.enum(["direct", "jumpHost", "bastion"]),
+  routeType: z.enum(["direct", "jumpHost", "bastion", "baotaPanel"]),
   jumpProfileId: z.string(),
   bastionProvider: z.string(),
   bastionApiBaseUrl: z.string(),
@@ -41,6 +42,10 @@ const schema = z.object({
   bastionAccountId: z.string(),
   teleportClusterName: z.string(),
   teleportInsecure: z.boolean(),
+  baotaPanelUrl: z.string(),
+  baotaPanelUsername: z.string(),
+  baotaPanelPassword: z.string(),
+  baotaClearPassword: z.boolean(),
   keySourceType: z.enum(["file", "vault"]),
   keyPath: z.string(),
   keyId: z.string(),
@@ -48,11 +53,21 @@ const schema = z.object({
   const isJumpServer = values.routeType === "bastion" && values.bastionProvider === "jumpserver";
   const isBoundary = values.routeType === "bastion" && values.bastionProvider === "boundary";
   const isTeleport = values.routeType === "bastion" && values.bastionProvider === "teleport";
-  if (!isJumpServer && !isBoundary && !values.host.trim()) {
+  const isBaota = values.routeType === "baotaPanel";
+  if (!isJumpServer && !isBoundary && !isBaota && !values.host.trim()) {
     context.addIssue({ code: "custom", path: ["host"], message: "required" });
   }
-  if (!isJumpServer && !isBoundary && !values.username.trim()) {
+  if (!isJumpServer && !isBoundary && !isBaota && !values.username.trim()) {
     context.addIssue({ code: "custom", path: ["username"], message: "required" });
+  }
+  if (isBaota) {
+    const panelUrl = values.baotaPanelUrl.trim();
+    if (!panelUrl) {
+      context.addIssue({ code: "custom", path: ["baotaPanelUrl"], message: "required" });
+    } else if (!/^https?:\/\/[^/\s]+/i.test(panelUrl)) {
+      context.addIssue({ code: "custom", path: ["baotaPanelUrl"], message: "invalid" });
+    }
+    return;
   }
   if (values.routeType === "jumpHost" && !values.jumpProfileId) context.addIssue({ code: "custom", path: ["jumpProfileId"], message: "required" });
   if (values.routeType === "bastion" && !values.bastionProvider.trim()) context.addIssue({ code: "custom", path: ["bastionProvider"], message: "required" });
@@ -103,10 +118,23 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
   const boundaryCliPathGlobal = useSettingsStore((state) => state.boundaryCliPath);
   const teleportCliPathGlobal = useSettingsStore((state) => state.teleportCliPath);
   const [failure, setFailure] = useState(false);
+  const [hasSavedBaotaPassword, setHasSavedBaotaPassword] = useState(false);
   const [keyLabel, setKeyLabel] = useState(profile?.keySource?.type === "vault" ? t("profile.vaultKeyStored") : "");
   const [importing, setImporting] = useState(false);
   const importedKeyId = useRef<string | null>(null);
   const committed = useRef(false);
+  useEffect(() => {
+    if (!profile || profile.connectionRoute.type !== "baotaPanel") return;
+    let active = true;
+    void credentialStatus(profile.id, "baota-panel-password")
+      .then((status) => {
+        if (active) setHasSavedBaotaPassword(status.hasCredential);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [profile]);
   const { control, register, handleSubmit, setValue, watch, formState: { errors, isSubmitting } } = useForm<Values>({
     resolver: zodResolver(schema),
     defaultValues: {
@@ -116,7 +144,13 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
       username: profile?.username ?? "",
       groupId: profile?.groupId ?? initialGroupId ?? "",
       authMethod: profile?.authMethod ?? "password",
-      routeType: profile?.connectionRoute.type === "jumpHost" ? "jumpHost" : profile?.connectionRoute.type === "bastion" ? "bastion" : "direct",
+      routeType: profile?.connectionRoute.type === "jumpHost"
+        ? "jumpHost"
+        : profile?.connectionRoute.type === "bastion"
+          ? "bastion"
+          : profile?.connectionRoute.type === "baotaPanel"
+            ? "baotaPanel"
+            : "direct",
       jumpProfileId: profile?.connectionRoute.type === "jumpHost" ? profile.connectionRoute.profileId : "",
       bastionProvider: profile?.connectionRoute.type === "bastion" ? profile.connectionRoute.provider : "jumpserver",
       bastionApiBaseUrl: profile?.connectionRoute.type === "bastion" ? (profile.connectionRoute.apiBaseUrl ?? "") : "",
@@ -125,6 +159,10 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
       bastionAccountId: profile?.connectionRoute.type === "bastion" ? (profile.connectionRoute.accountId ?? "") : "",
       teleportClusterName: profile?.connectionRoute.type === "bastion" ? (profile.connectionRoute.clusterName ?? "") : "",
       teleportInsecure: profile?.connectionRoute.type === "bastion" ? Boolean(profile.connectionRoute.insecure) : false,
+      baotaPanelUrl: profile?.connectionRoute.type === "baotaPanel" ? profile.connectionRoute.panelUrl : "",
+      baotaPanelUsername: profile?.connectionRoute.type === "baotaPanel" ? (profile.connectionRoute.panelUsername ?? "") : "",
+      baotaPanelPassword: "",
+      baotaClearPassword: false,
       keySourceType: profile?.keySource?.type ?? (matchMedia("(pointer: coarse)").matches ? "vault" : "file"),
       keyPath: profile?.keySource?.type === "file" ? profile.keySource.path : "",
       keyId: profile?.keySource?.type === "vault" ? profile.keySource.keyId : "",
@@ -163,6 +201,10 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
       return;
     }
     setValue("authMethod", "password", { shouldDirty: true });
+    if (next === "baotaPanel") {
+      setValue("port", 8888, { shouldDirty: true });
+      return;
+    }
     if (bastionProvider === "jumpserver") setValue("port", 2222, { shouldDirty: true });
     if (bastionProvider === "boundary") setValue("port", 9200, { shouldDirty: true });
     if (bastionProvider === "teleport") setValue("port", 3080, { shouldDirty: true });
@@ -234,14 +276,35 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
               : undefined,
             insecure: values.bastionProvider === "teleport" ? values.teleportInsecure : undefined,
           }
-        : { type: "direct" as const };
+        : values.routeType === "baotaPanel"
+          ? {
+              type: "baotaPanel" as const,
+              panelUrl: values.baotaPanelUrl.trim(),
+              panelUsername: values.baotaPanelUsername.trim() || undefined,
+              tlsFingerprint:
+                profile?.connectionRoute.type === "baotaPanel" &&
+                profile.connectionRoute.panelUrl.trim() === values.baotaPanelUrl.trim()
+                  ? profile.connectionRoute.tlsFingerprint
+                  : undefined,
+            }
+          : { type: "direct" as const };
     let host = values.host.trim();
     let port = values.port;
     let username = values.username.trim();
     let authMethod = values.authMethod;
-    // Bastion auth is provider-specific (Token / Access Key / SSO); profile authMethod is unused.
-    if (values.routeType === "bastion") {
+    // Bastion & Baota auth is route-specific; SSH profile authMethod is unused.
+    if (values.routeType === "bastion" || values.routeType === "baotaPanel") {
       authMethod = "password";
+    }
+    if (values.routeType === "baotaPanel") {
+      try {
+        const parsed = new URL(values.baotaPanelUrl.trim());
+        host = parsed.hostname;
+        port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+      } catch {
+        port = 8888;
+      }
+      username = values.baotaPanelUsername.trim() || "baota";
     }
     if (values.routeType === "bastion" && values.bastionProvider === "jumpserver") {
       const api = values.bastionApiBaseUrl.trim();
@@ -285,8 +348,16 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
       connectionRoute,
     };
     try {
-      if (profile) await updateProfile({ id: profile.id, sortOrder: profile.sortOrder, ...request });
-      else await createProfile(request);
+      const saved = profile
+        ? await updateProfile({ id: profile.id, sortOrder: profile.sortOrder, ...request })
+        : await createProfile(request);
+      if (values.routeType === "baotaPanel") {
+        if (values.baotaClearPassword) {
+          await saveBaotaPanelPassword(saved.id, null).catch(() => undefined);
+        } else if (values.baotaPanelPassword.length > 0) {
+          await saveBaotaPanelPassword(saved.id, values.baotaPanelPassword).catch(() => undefined);
+        }
+      }
       committed.current = true;
       onClose();
     } catch {
@@ -426,6 +497,7 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
                   <TabsTrigger value="direct" disabled={busy}>{t("profile.routeTabDirect")}</TabsTrigger>
                   <TabsTrigger value="jumpHost" disabled={busy}>{t("profile.routeTabJumpHost")}</TabsTrigger>
                   <TabsTrigger value="bastion" disabled={busy}>{t("profile.routeTabBastion")}</TabsTrigger>
+                  <TabsTrigger value="baotaPanel" disabled={busy}>{t("profile.routeTabBaota")}</TabsTrigger>
                 </TabsList>
 
                 <div className="mt-4 space-y-5">
@@ -559,6 +631,71 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
                         {renderHelperCliWarning()}
                       </>
                     )}
+                  </FieldGroup>
+                </TabsContent>
+
+                <TabsContent value="baotaPanel" className="mt-5 space-y-5">
+                  <FieldGroup title={t("baota.panelSection")}>
+                    <FormField
+                      id="profile-baota-url"
+                      label={t("baota.panelUrl")}
+                      error={
+                        errors.baotaPanelUrl
+                          ? t(errors.baotaPanelUrl.message === "invalid" ? "validation.baotaPanelUrlInvalid" : "validation.baotaPanelUrl")
+                          : undefined
+                      }
+                      hint={t("baota.panelUrlHint")}
+                    >
+                      <Input
+                        id="profile-baota-url"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        disabled={busy}
+                        placeholder="https://192.168.1.10:8888/entry"
+                        aria-invalid={Boolean(errors.baotaPanelUrl)}
+                        {...register("baotaPanelUrl")}
+                      />
+                    </FormField>
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <FormField
+                        id="profile-baota-username"
+                        label={t("baota.panelUsername")}
+                        hint={t("baota.panelUsernameHint")}
+                      >
+                        <Input
+                          id="profile-baota-username"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          autoComplete="off"
+                          disabled={busy}
+                          placeholder={t("baota.optionalPlaceholder")}
+                          {...register("baotaPanelUsername")}
+                        />
+                      </FormField>
+                      <FormField
+                        id="profile-baota-password"
+                        label={t("baota.panelPassword")}
+                        hint={t(hasSavedBaotaPassword ? "baota.panelPasswordSavedHint" : "baota.panelPasswordHint")}
+                      >
+                        <Input
+                          id="profile-baota-password"
+                          type="password"
+                          autoComplete="new-password"
+                          disabled={busy}
+                          placeholder={hasSavedBaotaPassword ? "••••••••" : t("baota.optionalPlaceholder")}
+                          {...register("baotaPanelPassword")}
+                        />
+                      </FormField>
+                    </div>
+                    {hasSavedBaotaPassword && (
+                      <label className="flex items-center gap-2 text-xs text-[hsl(var(--muted))]">
+                        <input type="checkbox" disabled={busy} {...register("baotaClearPassword")} />
+                        <span>{t("baota.clearSavedPassword")}</span>
+                      </label>
+                    )}
+                    <p className="text-xs leading-relaxed text-[hsl(var(--muted))]">{t("baota.terminalOnlyNotice")}</p>
                   </FieldGroup>
                 </TabsContent>
               </Tabs>

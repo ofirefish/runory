@@ -18,7 +18,7 @@ const MAX_ENV_BYTES: usize = 256 * 1024;
 
 pub struct RemoteFsWriteEnvAction;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WriteEnvInput {
     path: String,
@@ -103,7 +103,7 @@ impl WorkflowAction for RemoteFsWriteEnvAction {
                     "secretRef requires Core secret resolver (Vault binding)".into(),
                 )
             })?;
-            resolver.resolve(reference).await?
+            resolver.resolve_for_plugin(&ctx.plugin_id, reference).await?
         } else {
             Zeroizing::new(parsed.content.clone().unwrap_or_default())
         };
@@ -115,10 +115,7 @@ impl WorkflowAction for RemoteFsWriteEnvAction {
         }
 
         let (sessions, session_id) = require_session(ctx, self.id())?;
-        let sftp = sessions
-            .sftp_channel(session_id)
-            .await
-            .map_err(|err| PluginError::RemoteExecution(format!("{err:?}")))?;
+        let sftp = super::util::open_sftp(ctx, &sessions, session_id).await?;
         let (path, size) = sftp
             .write_text(&parsed.path, body.as_str())
             .await

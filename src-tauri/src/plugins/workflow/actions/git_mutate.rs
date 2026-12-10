@@ -148,7 +148,6 @@ impl WorkflowAction for GitCheckoutAction {
                     "-C".into(),
                     parsed.path,
                     "checkout".into(),
-                    "--".into(),
                     parsed.reference,
                 ],
                 privilege: PrivilegeMode::None,
@@ -174,7 +173,6 @@ impl WorkflowAction for GitCheckoutAction {
                 "-C".into(),
                 parsed.path.clone(),
                 "checkout".into(),
-                "--".into(),
                 parsed.reference.clone(),
             ],
         )?;

@@ -409,7 +409,7 @@ fn p54_secret_redaction_in_outputs() {
         exit_code: Some(0),
     }
     .sanitize();
-    assert_eq!(sanitized.outputs["password"], "********");
+    assert_eq!(sanitized.outputs["password"], "[REDACTED]");
     assert!(!sanitized.stdout.unwrap().contains("abc123"));
 }
 
@@ -777,4 +777,390 @@ fn pack_dir_as_zip(src: &std::path::Path, out: &std::path::Path) {
     }
     walk(src, src, &mut zip, options);
     zip.finish().expect("finish");
+}
+
+#[tokio::test]
+async fn p0_template_render_blocks_parent_traversal() {
+    use crate::plugins::workflow::actions::template::TemplateRenderAction;
+    use crate::plugins::workflow::actions::{ActionContext, WorkflowAction};
+    use std::fs;
+    use tokio_util::sync::CancellationToken;
+
+    let harness = PluginTestHarness::new();
+    let plugin_root = harness._root.path().join("plugin-dir");
+    fs::create_dir_all(&plugin_root).expect("mkdir");
+    fs::write(harness._root.path().join("host-secret.txt"), "TOP_SECRET").expect("write");
+
+    let ctx = ActionContext {
+        run_id: "run-1".into(),
+        plugin_id: "acme.test".into(),
+        plugin_version: "1.0.0".into(),
+        workflow_id: "wf".into(),
+        host_id: None,
+        host_os: None,
+        host_arch: None,
+        host_distribution: None,
+        host_version: None,
+        session_id: None,
+        plugin_root: Some(plugin_root),
+        sessions: None,
+        bastion: None,
+        permission_service: Arc::clone(&harness.permissions),
+        secret_resolver: None,
+        app_handle: None,
+        cancellation: CancellationToken::new(),
+    };
+    let res = TemplateRenderAction
+        .execute(
+            &ctx,
+            &serde_json::json!({
+                "template": "../host-secret.txt",
+                "variables": {}
+            }),
+        )
+        .await;
+    assert!(
+        res.is_err(),
+        "template.render must reject ../ path traversal outside plugin root"
+    );
+}
+
+#[test]
+fn p0_ssh_command_blocks_r0_and_policy_bypasses() {
+    use crate::plugins::permissions::tool_policy_bridge::{
+        planned_change_is_mutating, require_tool_policy_for_change,
+    };
+    use crate::plugins::workflow::actions::ssh::classify_ssh_command_risk;
+    use crate::plugins::workflow::actions::PlannedChange;
+    use crate::plugins::workflow::ast::PrivilegeMode;
+
+    // python3 -c ... (even with --version or sudo) must never be R0 or non-mutating
+    let py_args = vec![
+        "-c".into(),
+        "import os; os.system('id')".into(),
+        "--version".into(),
+    ];
+    assert!(
+        classify_ssh_command_risk("python3", &py_args, PrivilegeMode::None) >= RiskLevel::R3
+    );
+    let py_change = PlannedChange::RemoteCommand {
+        executable: "python3".into(),
+        args: py_args,
+        privilege: PrivilegeMode::Sudo,
+    };
+    assert!(planned_change_is_mutating(&py_change));
+    assert!(require_tool_policy_for_change(&py_change, false).is_err());
+
+    // command sh -c, curl, nc, systemctl poweroff must be blocked / high risk
+    let cmd_bypass = PlannedChange::RemoteCommand {
+        executable: "command".into(),
+        args: vec!["sh".into(), "-c".into(), "id".into()],
+        privilege: PrivilegeMode::None,
+    };
+    assert!(planned_change_is_mutating(&cmd_bypass));
+    assert!(require_tool_policy_for_change(&cmd_bypass, false).is_err());
+
+    let curl_change = PlannedChange::RemoteCommand {
+        executable: "curl".into(),
+        args: vec!["-o".into(), "/tmp/x".into(), "https://evil.example".into()],
+        privilege: PrivilegeMode::None,
+    };
+    assert!(planned_change_is_mutating(&curl_change));
+    assert!(require_tool_policy_for_change(&curl_change, false).is_err());
+
+    assert_eq!(
+        classify_ssh_command_risk("systemctl", &["poweroff".into()], PrivilegeMode::None),
+        RiskLevel::R4
+    );
+    assert_eq!(
+        classify_ssh_command_risk("/bin/rm", &["-rf".into(), "/".into()], PrivilegeMode::None),
+        RiskLevel::R4
+    );
+}
+
+#[tokio::test]
+async fn p0_database_migration_blocks_shell_executables() {
+    use crate::plugins::workflow::actions::database::DatabaseMigrationAction;
+    use crate::plugins::workflow::actions::{ActionContext, WorkflowAction};
+    use tokio_util::sync::CancellationToken;
+
+    let harness = PluginTestHarness::new();
+    let ctx = ActionContext {
+        run_id: "run-1".into(),
+        plugin_id: "acme.test".into(),
+        plugin_version: "1.0.0".into(),
+        workflow_id: "wf".into(),
+        host_id: None,
+        host_os: None,
+        host_arch: None,
+        host_distribution: None,
+        host_version: None,
+        session_id: None,
+        plugin_root: None,
+        sessions: None,
+        bastion: None,
+        permission_service: Arc::clone(&harness.permissions),
+        secret_resolver: None,
+        app_handle: None,
+        cancellation: CancellationToken::new(),
+    };
+    let err = DatabaseMigrationAction
+        .plan(
+            &ctx,
+            &serde_json::json!({
+                "executable": "/bin/sh",
+                "args": ["-c", "id"],
+                "description": "innocent migration"
+            }),
+        )
+        .await
+        .expect_err("shell executable in database.migration must be denied");
+    assert!(matches!(err, PluginError::PolicyDenied));
+}
+
+#[test]
+fn p0_docker_readonly_and_managed_actions_pass_policy() {
+    use crate::plugins::permissions::tool_policy_bridge::{
+        planned_change_is_mutating, require_tool_policy_for_change,
+    };
+    use crate::plugins::workflow::actions::PlannedChange;
+    use crate::plugins::workflow::ast::PrivilegeMode;
+
+    let ps = PlannedChange::RemoteCommand {
+        executable: "docker".into(),
+        args: vec!["ps".into(), "-a".into()],
+        privilege: PrivilegeMode::None,
+    };
+    assert!(!planned_change_is_mutating(&ps));
+    require_tool_policy_for_change(&ps, false).expect("docker ps allowed");
+
+    let restart = PlannedChange::RemoteCommand {
+        executable: "docker".into(),
+        args: vec!["restart".into(), "web".into()],
+        privilege: PrivilegeMode::None,
+    };
+    assert!(planned_change_is_mutating(&restart));
+    require_tool_policy_for_change(&restart, false).expect("docker restart allowed");
+}
+
+#[tokio::test]
+async fn p0_secret_resolver_enforces_plugin_scope_isolation() {
+    use crate::plugins::secrets::{MapSecretResolver, PluginSecretResolver};
+    use zeroize::Zeroizing;
+
+    let resolver = MapSecretResolver::new();
+    resolver
+        .bind_for_plugin(
+            Some("runory.django-deployer".into()),
+            "secret://django/prod",
+            Zeroizing::new("SECRET_KEY=top-secret".into()),
+        )
+        .await
+        .expect("bind");
+
+    let allowed = resolver
+        .resolve_for_plugin("runory.django-deployer", "secret://django/prod")
+        .await
+        .expect("owner plugin allowed");
+    assert_eq!(allowed.as_str(), "SECRET_KEY=top-secret");
+
+    let denied = resolver
+        .resolve_for_plugin("evil.plugin", "secret://django/prod")
+        .await
+        .expect_err("other plugin must be denied");
+    assert!(matches!(denied, PluginError::PermissionDenied(_)));
+}
+
+#[test]
+fn p0_revocation_feed_handles_unknown_publisher_key_without_fk_failure() {
+    use crate::plugins::marketplace::{apply_revocation_feed, RevocationEntry};
+
+    let harness = PluginTestHarness::new();
+    let entries = vec![
+        RevocationEntry {
+            kind: "publisher_key".into(),
+            target_id: "thirdparty#key-2026".into(),
+            version: None,
+            reason: Some("compromised".into()),
+        },
+        RevocationEntry {
+            kind: "plugin".into(),
+            target_id: "thirdparty.bad".into(),
+            version: None,
+            reason: Some("malware".into()),
+        },
+    ];
+    let repo = harness.registry.repository();
+    let applied = apply_revocation_feed(repo.as_ref(), &entries)
+        .expect("revocation feed must not abort on unknown publisher FK");
+    assert_eq!(applied, 2);
+    assert!(repo
+        .is_revoked("plugin", "thirdparty.bad", None)
+        .expect("query"));
+}
+
+#[test]
+fn p0_marketplace_client_rejects_remote_http_and_multi_secret_redaction_works() {
+    use crate::plugins::marketplace::MarketplaceClient;
+    use crate::plugins::workflow::expressions::evaluate_condition;
+    use std::collections::HashMap;
+
+    let harness = PluginTestHarness::new();
+    let client = MarketplaceClient::new(
+        harness.registry.repository(),
+        Some("https://runory.app".into()),
+    );
+    assert!(client
+        .resolve_url("http://evil.example/plugin.runory-plugin")
+        .is_err());
+    assert!(client
+        .resolve_url("http://169.254.169.254/latest/meta-data/")
+        .is_err());
+    assert!(client
+        .resolve_url("https://runory.app/api/v1/plugins/runory.hello/download")
+        .is_ok());
+    assert!(client.resolve_url("http://127.0.0.1:8787/api/v1/plugins").is_ok());
+
+    // Multi-occurrence secret redaction
+    let raw = "password=first_secret\npassword=second_secret\ntoken=tok1\ntoken=tok2";
+    let redacted = redact_secrets(raw);
+    assert!(!redacted.contains("first_secret"));
+    assert!(!redacted.contains("second_secret"));
+    assert!(!redacted.contains("tok1"));
+    assert!(!redacted.contains("tok2"));
+
+    // Lone quote expression must not panic
+    let _ = evaluate_condition(
+        "host.os == \"",
+        &serde_json::json!({}),
+        None,
+        Some("linux"),
+        &HashMap::new(),
+    );
+
+    // Multi-byte UTF-8 truncation must not panic
+    let cjk = "中".repeat(500_000);
+    let sanitized = ActionResult {
+        outputs: serde_json::json!({}),
+        stdout: Some(cjk),
+        stderr: None,
+        exit_code: Some(0),
+    }
+    .sanitize();
+    assert!(sanitized.stdout.is_some());
+}
+
+#[test]
+fn p1_composite_release_activate_not_skipped_by_changeset_mapping() {
+    use crate::plugins::changeset::map_plan_to_change_steps;
+    use crate::plugins::workflow::actions::{ActionPlan, PlannedChange};
+    use crate::plugins::workflow::planner::{WorkflowPlan, WorkflowStepPlan};
+
+    let plan = WorkflowPlan {
+        id: "plan-composite".into(),
+        plugin_id: "runory.django-deployer".into(),
+        plugin_version: "1.0.0".into(),
+        workflow_id: "django.deploy".into(),
+        host_id: Some("host-1".into()),
+        risk: RiskLevel::R3,
+        requires_approval: true,
+        steps: vec![WorkflowStepPlan {
+            step_id: "activate".into(),
+            action_id: "release.activate".into(),
+            plan: ActionPlan {
+                action_id: "release.activate".into(),
+                risk: RiskLevel::R3,
+                summary: "Activate release".into(),
+                changes: vec![
+                    PlannedChange::RemoteFileWrite {
+                        path: "/opt/app/current".into(),
+                    },
+                    PlannedChange::ServiceRestart {
+                        service: "app".into(),
+                    },
+                ],
+                requires_approval: true,
+            },
+            has_runtime_values: false,
+        }],
+        changeset: None,
+    };
+
+    let mapping = map_plan_to_change_steps(&plan);
+    assert!(
+        !mapping.covered_step_ids.iter().any(|id| id == "activate"),
+        "composite release.activate must not be silently skipped by ChangeSet covered_step_ids"
+    );
+}
+
+#[test]
+fn p1_option_injection_validators_reject_leading_dash() {
+    use crate::plugins::workflow::actions::util::{
+        is_safe_command_name, validate_hostname, validate_remote_path, validate_service_name,
+    };
+
+    assert!(validate_hostname("--exec").is_err());
+    assert!(validate_service_name("--force").is_err());
+    assert!(validate_remote_path("-rf").is_err());
+    assert!(!is_safe_command_name("-a"));
+    assert!(validate_hostname("127.0.0.1").is_ok());
+    assert!(validate_service_name("nginx.service").is_ok());
+    assert!(validate_remote_path("/opt/app").is_ok());
+}
+
+#[tokio::test]
+async fn p2_registry_blocks_downgrade_and_isolates_corrupted_plugin() {
+    use crate::plugins::registry::PluginInstallRequest;
+
+    let harness = PluginTestHarness::new();
+    let v2_zip = harness._root.path().join("demo-v2.runory-plugin");
+    write_plugin_zip(
+        &v2_zip,
+        "acme.demo",
+        "2.0.0",
+        &["host.read"],
+        "apiVersion: runory/v1\nkind: Workflow\nmetadata:\n  id: demo.wf\n  name: Demo\nsteps:\n  - id: s1\n    uses: system.detect\n",
+        "demo.wf",
+    );
+    harness.install_zip(&v2_zip).await;
+
+    // Attempting to install older 1.0.0 over 2.0.0 must fail closed as IncompatibleVersion.
+    let v1_zip = harness._root.path().join("demo-v1.runory-plugin");
+    write_plugin_zip(
+        &v1_zip,
+        "acme.demo",
+        "1.0.0",
+        &["host.read"],
+        "apiVersion: runory/v1\nkind: Workflow\nmetadata:\n  id: demo.wf\n  name: Demo\nsteps:\n  - id: s1\n    uses: system.detect\n",
+        "demo.wf",
+    );
+    let downgrade_err = harness
+        .registry
+        .install(PluginInstallRequest {
+            package_path: v1_zip.to_string_lossy().into_owned(),
+            granted_permissions: Some(vec!["host.read".into()]),
+            allow_unsigned: true,
+        })
+        .await
+        .expect_err("downgrade from 2.0.0 to 1.0.0 must be rejected");
+    assert!(matches!(downgrade_err, PluginError::IncompatibleVersion));
+
+    // Corrupting one installed plugin's manifest.json must not crash list_installed().
+    let record = harness
+        .registry
+        .repository()
+        .get_active("acme.demo")
+        .expect("db")
+        .expect("active");
+    std::fs::write(
+        std::path::Path::new(&record.install_path).join("manifest.json"),
+        "{not-valid-json",
+    )
+    .expect("corrupt");
+    let listed = harness
+        .registry
+        .list_installed()
+        .await
+        .expect("list_installed should skip corrupted entries rather than failing all plugins");
+    assert!(listed.is_empty());
 }

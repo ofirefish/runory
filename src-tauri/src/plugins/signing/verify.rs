@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
@@ -159,7 +159,7 @@ pub fn verify_package(package: &Path, options: &VerifyOptions) -> PluginResult<V
     .map_err(|_| PluginError::SignatureInvalid)?;
     let signature =
         Signature::from_slice(&signature_bytes).map_err(|_| PluginError::SignatureInvalid)?;
-    if verifying.verify(&digest, &signature).is_err() {
+    if verifying.verify_strict(&digest, &signature).is_err() {
         return Ok(VerifyResult {
             trust: TrustStatus::InvalidSignature,
             metadata: Some(metadata),

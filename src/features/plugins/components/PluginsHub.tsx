@@ -240,6 +240,8 @@ export function PluginsHub({
         size="sm"
         variant="secondary"
         disabled={actionBusy}
+        aria-pressed={developerMode}
+        aria-label={developerMode ? t("plugins.developer.on") : t("plugins.developer.off")}
         onClick={() => void toggleDeveloperMode()}
         title={developerMode ? t("plugins.developer.on") : t("plugins.developer.off")}
       >
@@ -248,7 +250,16 @@ export function PluginsHub({
           {developerMode ? t("plugins.developer.onShort") : t("plugins.developer.offShort")}
         </span>
       </Button>
-      <Button type="button" size="sm" onClick={() => { setInstallTarget(null); setInstallOpen(true); }}>
+      <Button
+        type="button"
+        size="sm"
+        aria-label={t("plugins.install.openShort")}
+        title={t("plugins.install.openShort")}
+        onClick={() => {
+          setInstallTarget(null);
+          setInstallOpen(true);
+        }}
+      >
         <PackagePlus size={15} aria-hidden="true" />
         <span className="plugins-hub-action-label">{t("plugins.install.openShort")}</span>
       </Button>

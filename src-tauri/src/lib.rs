@@ -7,6 +7,7 @@ pub mod agent;
 mod agentic;
 #[cfg(not(mobile))]
 mod app_update;
+mod baota;
 mod cloud;
 mod commands;
 // BastionProvider Phase A/B: route resolution, providers, flow + terminal bridge.
@@ -151,6 +152,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(ServerSessionManager::default())
         .manage(JumpConnectionManager::default())
+        .manage(baota::BaotaAuthManager::default())
+        .manage(baota::BaotaSessionManager::default())
         .manage({
             use connection::{default_bastion_registry, BastionFlowService};
             BastionFlowService::new(std::sync::Arc::new(default_bastion_registry()))
@@ -161,19 +164,33 @@ pub fn run() {
         // configured model through ModelGateway and only classifies its
         // output. Registration happens in `setup` once the gateway exists.
         .manage(LocalFileGrantService::default())
-        .on_window_event(|window, event| {
-            let WindowEvent::DragDrop(event) = event else {
-                return;
-            };
-            match event {
-                DragDropEvent::Drop { paths, .. } => {
-                    let paths = paths.clone();
-                    window
-                        .state::<LocalFileGrantService>()
-                        .stage_upload_drop(paths);
-                }
-                _ => {}
+        .on_window_event(|window, event| match event {
+            WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+                let paths = paths.clone();
+                window
+                    .state::<LocalFileGrantService>()
+                    .stage_upload_drop(paths);
             }
+            WindowEvent::Destroyed if window.label() == "main" => {
+                let app_handle = window.app_handle().clone();
+                for (label, child) in app_handle.webview_windows() {
+                    if label.starts_with("baota-login-") {
+                        let _ = child.close();
+                    }
+                }
+                for (label, child) in app_handle.webviews() {
+                    if label.starts_with("baota-panel-") {
+                        let _ = child.close();
+                    }
+                }
+                let auth = window.state::<baota::BaotaAuthManager>().inner().clone();
+                let sessions = window.state::<baota::BaotaSessionManager>().inner().clone();
+                tauri::async_runtime::spawn(async move {
+                    auth.clear_all().await;
+                    sessions.disconnect_all().await;
+                });
+            }
+            _ => {}
         })
         .setup(|app| {
             #[cfg(any(target_os = "linux", windows))]
@@ -273,12 +290,19 @@ pub fn run() {
                     Box::new(std::io::Error::other(error.to_string()))
                 })?;
             let sessions = app.state::<ServerSessionManager>().inner().clone();
-            app.manage(Arc::new(WorkflowExecutor::with_services(
-                Arc::clone(&plugin_registry),
-                Arc::new(sessions),
-                Some(change_sets),
-                Some(agent_policy_for_plugins),
-            )));
+            let bastion = app
+                .state::<connection::BastionSessionBridge>()
+                .inner()
+                .clone();
+            app.manage(Arc::new(
+                WorkflowExecutor::with_services(
+                    Arc::clone(&plugin_registry),
+                    Arc::new(sessions),
+                    Some(change_sets),
+                    Some(agent_policy_for_plugins),
+                )
+                .with_bastion(Arc::new(bastion)),
+            ));
             app.manage(plugin_registry);
             let mcp_gateway = McpGateway::new(
                 McpConfigRepository::new(JsonRepository::new(
@@ -591,7 +615,15 @@ pub fn run() {
             commands::deployment::deployment_go_control,
             commands::deployment::deployment_list_go_runtimes,
             commands::deployment::deployment_html_provision,
-            commands::deployment::deployment_proxy_provision
+            commands::deployment::deployment_proxy_provision,
+            commands::baota::prepare_baota_connection,
+            commands::baota::trust_baota_tls_certificate,
+            commands::baota::connect_baota_profile,
+            commands::baota::cancel_baota_auth,
+            commands::baota::save_baota_panel_password,
+            commands::baota::baota_panel_webview_show,
+            commands::baota::baota_panel_webview_hide,
+            commands::baota::baota_panel_webview_close
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|error| eprintln!("failed to run Runory: {error}"));

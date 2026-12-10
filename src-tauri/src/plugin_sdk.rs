@@ -229,10 +229,23 @@ pub fn inspect_plugin_package(path: &Path) -> PluginResult<InspectReport> {
         .iter()
         .map(|entry| format!("{} → {}", entry.id, entry.command))
         .collect();
-    let signature_status = crate::plugins::signing::verify::inspect_signature_status(
-        path,
-        &crate::plugins::signing::verify::VerifyOptions::default(),
-    );
+    let verify_opts = crate::plugins::signing::verify::VerifyOptions {
+        developer_mode: false,
+        known_keys: vec![crate::plugins::signing::verify::TrustedPublisherKey {
+            key_id: crate::plugins::signing::official_keys::OFFICIAL_RUNORY_KEY_ID.to_owned(),
+            publisher_id: crate::plugins::signing::official_keys::OFFICIAL_RUNORY_PUBLISHER
+                .to_owned(),
+            public_key_b64: crate::plugins::signing::official_keys::OFFICIAL_RUNORY_PUBLIC_KEY_B64
+                .to_owned(),
+            revoked: false,
+        }],
+        official_publishers: vec![
+            crate::plugins::signing::official_keys::OFFICIAL_RUNORY_PUBLISHER.to_owned(),
+        ],
+        verified_publishers: Vec::new(),
+    };
+    let signature_status =
+        crate::plugins::signing::verify::inspect_signature_status(path, &verify_opts);
     Ok(InspectReport {
         plugin_id: inspection.manifest.id,
         name: inspection.manifest.name,

@@ -138,11 +138,13 @@
       },
       {
         "id": "django.restart",
-        "file": "workflows/restart.yaml"
+        "file": "workflows/restart.yaml",
+        "inputSchema": "ui/project.schema.json"
       },
       {
         "id": "django.logs",
-        "file": "workflows/logs.yaml"
+        "file": "workflows/logs.yaml",
+        "inputSchema": "ui/project.schema.json"
       },
       {
         "id": "django.health",

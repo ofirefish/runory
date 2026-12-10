@@ -27,8 +27,13 @@ export function ServerProfileDetails({ profile, groupName, onConnect, onEdit, on
       ? t("profile.routeJumpHost")
       : profile.connectionRoute.type === "bastion"
         ? t("profile.routeBastion")
-        : t("profile.routeDirect"),
+        : profile.connectionRoute.type === "baotaPanel"
+          ? t("profile.routeBaota")
+          : t("profile.routeDirect"),
   ]);
+  if (profile.connectionRoute.type === "baotaPanel") {
+    rows.push([t("baota.panelUrl"), profile.connectionRoute.panelUrl]);
+  }
   if (profile.keySource) rows.push([t("profile.keyStorage"), t(profile.keySource.type === "file" ? "profile.keyFile" : "profile.keyVault")]);
   return <section className="server-profile-details" aria-label={t("serverManagement.details")}>
     {onClose && <div className="server-details-toolbar"><span>{t("serverManagement.details")}</span><Button variant="ghost" size="icon" aria-label={t("serverManagement.closeDetails")} title={t("serverManagement.closeDetails")} onClick={onClose}><X size={16} /></Button></div>}

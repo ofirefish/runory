@@ -120,7 +120,7 @@ pub async fn plugin_marketplace_prepare_install(
     let result = plugins
         .prepare_install(
             &package_path,
-            app_settings.plugin_developer_mode,
+            false,
             Some((&plugin_id, &selected.version)),
         )
         .await;
@@ -237,12 +237,61 @@ pub async fn plugin_workflow_get_form(
         .map_err(AppError::from)
 }
 
+async fn resolve_target_profile_id(
+    host_id: Option<&str>,
+    session_id: Option<&str>,
+    sessions: &crate::ssh::ServerSessionManager,
+    bastion: &crate::connection::BastionSessionBridge,
+) -> Option<uuid::Uuid> {
+    if let Some(sid) = session_id.and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok()) {
+        use crate::agent::transport::{SessionTransport, UnifiedSessionTransport};
+        let transport = UnifiedSessionTransport::new(sessions, Some(bastion));
+        if let Ok(profile_id) = transport.profile_id(sid).await {
+            return Some(profile_id);
+        }
+    }
+    host_id.and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
+}
+
 #[tauri::command]
 pub async fn plugin_workflow_plan(
     request: WorkflowPlanRequest,
     executor: State<'_, Arc<WorkflowExecutor>>,
+    sessions: State<'_, crate::ssh::ServerSessionManager>,
+    bastion: State<'_, crate::connection::BastionSessionBridge>,
+    profiles: State<'_, crate::profiles::ProfileService>,
+    cloud_policy: State<'_, crate::cloud::CloudPolicyService>,
 ) -> AppResult<WorkflowPlan> {
-    executor.plan(request).await.map_err(AppError::from)
+    let profile_id = resolve_target_profile_id(
+        request.host_id.as_deref(),
+        request.session_id.as_deref(),
+        sessions.inner(),
+        bastion.inner(),
+    )
+    .await;
+    let policy_target = if let Some(pid) = profile_id {
+        cloud_policy
+            .authorize(pid, crate::cloud::CloudPolicyAction::Operate)
+            .await?;
+        match profiles.get(pid).await {
+            Ok(profile) => Some(crate::policy::PolicyTarget {
+                server_id: profile.id,
+                group_id: profile.group_id,
+                environment: profile.environment,
+            }),
+            Err(_) => Some(crate::policy::PolicyTarget {
+                server_id: pid,
+                group_id: None,
+                environment: None,
+            }),
+        }
+    } else {
+        None
+    };
+    executor
+        .plan_with_policy_target(request, policy_target)
+        .await
+        .map_err(AppError::from)
 }
 
 #[tauri::command]
@@ -250,7 +299,24 @@ pub async fn plugin_workflow_execute(
     plan_id: String,
     app: tauri::AppHandle,
     executor: State<'_, Arc<WorkflowExecutor>>,
+    sessions: State<'_, crate::ssh::ServerSessionManager>,
+    bastion: State<'_, crate::connection::BastionSessionBridge>,
+    cloud_policy: State<'_, crate::cloud::CloudPolicyService>,
 ) -> AppResult<WorkflowRunDto> {
+    if let Some((host_id, session_id)) = executor.peek_plan_target(&plan_id).await {
+        if let Some(pid) = resolve_target_profile_id(
+            host_id.as_deref(),
+            session_id.as_deref(),
+            sessions.inner(),
+            bastion.inner(),
+        )
+        .await
+        {
+            cloud_policy
+                .authorize(pid, crate::cloud::CloudPolicyAction::Operate)
+                .await?;
+        }
+    }
     executor
         .execute(&plan_id, Some(app))
         .await
@@ -277,7 +343,7 @@ pub async fn plugin_secret_bind(
         .secret_store()
         .ok_or(AppError::PluginWorkflowInvalid)?;
     store
-        .bind(request.secret_ref, value)
+        .bind_for_plugin(request.plugin_id, request.secret_ref, value)
         .await
         .map_err(AppError::from)
 }

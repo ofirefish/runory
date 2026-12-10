@@ -99,15 +99,17 @@ export function ServerManagement({ query, onQueryChange, onConnectProfile, onCre
     const state = sessionTabs.find((tab) => tab.profileId === profile.id && tab.state === "connected")?.state ?? sessionTabs.find((tab) => tab.profileId === profile.id)?.state ?? "idle";
     const connectionRoute = profile.connectionRoute;
     const jumpProfile = connectionRoute.type === "jumpHost" ? profiles.find((candidate) => candidate.id === connectionRoute.profileId) : undefined;
+    const isBaota = connectionRoute.type === "baotaPanel";
     return <HostItem key={profile.id}
-      name={profile.name} address={`${profile.username}@${profile.host}${profile.port === 22 ? "" : `:${profile.port}`}`}
+      name={profile.name}
+      address={isBaota ? connectionRoute.panelUrl : `${profile.username}@${profile.host}${profile.port === 22 ? "" : `:${profile.port}`}`}
       active={selectedProfileId === profile.id} state={state} osDistribution={profile.osDistribution}
-      summary={`${t(profile.authMethod === "password" ? "profile.password" : "profile.privateKey")}${profile.connectionRoute.type === "jumpHost" ? ` · ${t("profile.routeJumpHost")}` : ""}`}
+      summary={isBaota ? t("profile.routeBaota") : `${t(profile.authMethod === "password" ? "profile.password" : "profile.privateKey")}${profile.connectionRoute.type === "jumpHost" ? ` · ${t("profile.routeJumpHost")}` : ""}`}
       jumpHostLabel={profile.connectionRoute.type === "jumpHost" ? jumpProfile ? t("profile.jumpHostIndicatorNamed", { name: jumpProfile.name }) : t("profile.jumpHostIndicator") : undefined}
       labels={{ viewDetails: t("serverManagement.viewDetails"), edit: t("profile.editTitle"), delete: t("profile.deleteTitle"), moveUp: t("profile.moveUp", { name: profile.name }), moveDown: t("profile.moveDown", { name: profile.name }), more: t("common.moreActions"), status: t(`status.${state}`), connect: t("serverManagement.openSession"), drag: t("serverManagement.dragHost", { name: profile.name }) }}
       onDragPointerDown={(event) => drag.startDrag(event, profile.id)} dragging={drag.draggedId === profile.id} dragDisabled={drag.moving || loading || dialog !== null}
       onViewDetails={() => selectProfile(profile.id)}
-      onCreateTunnel={onCreateTunnel ? () => onCreateTunnel(profile.id) : undefined} tunnelLabel={t("tunnels.create")}
+      onCreateTunnel={!isBaota && onCreateTunnel ? () => onCreateTunnel(profile.id) : undefined} tunnelLabel={t("tunnels.create")}
       pluginActions={hostMenus
         .filter((menu) => Boolean(menu.workflowId))
         .map((menu) => ({

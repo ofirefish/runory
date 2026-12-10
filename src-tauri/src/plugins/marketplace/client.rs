@@ -26,34 +26,111 @@ pub struct MarketplaceClient {
     http: reqwest::Client,
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if lower == "localhost" {
+        return true;
+    }
+    lower
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn is_forbidden_ssrf_ip(host: &str) -> bool {
+    let stripped = host.trim_matches(|c| c == '[' || c == ']');
+    let Ok(ip) = stripped.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn validate_marketplace_url(raw: &str, allow_http_loopback: bool) -> PluginResult<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw).map_err(|_| PluginError::MarketplaceUnavailable)?;
+    let Some(host) = parsed.host_str() else {
+        return Err(PluginError::MarketplaceUnavailable);
+    };
+    if is_forbidden_ssrf_ip(host) {
+        return Err(PluginError::MarketplaceUnavailable);
+    }
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if allow_http_loopback && is_loopback_host(host) => Ok(parsed),
+        _ => Err(PluginError::MarketplaceUnavailable),
+    }
+}
+
+fn build_http_client() -> reqwest::Client {
+    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let target = attempt.url();
+        let Some(host) = target.host_str() else {
+            return attempt.error("redirect missing host");
+        };
+        if is_forbidden_ssrf_ip(host) {
+            return attempt.error("redirect to forbidden IP blocked");
+        }
+        let prev_was_https = attempt
+            .previous()
+            .iter()
+            .any(|prev| prev.scheme() == "https");
+        if prev_was_https && target.scheme() != "https" {
+            return attempt.error("https to http redirect downgrade blocked");
+        }
+        if target.scheme() != "https" && !(target.scheme() == "http" && is_loopback_host(host)) {
+            return attempt.error("non-https redirect blocked");
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .redirect(redirect)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 impl MarketplaceClient {
     pub fn new(repository: Arc<PluginRegistryRepository>, base_url: Option<String>) -> Self {
         Self {
             base_url,
             repository,
-            http: reqwest::Client::new(),
+            http: build_http_client(),
         }
     }
 
     pub fn resolve_url(&self, url: &str) -> PluginResult<String> {
-        if url.starts_with("http://") || url.starts_with("https://") {
-            return Ok(url.to_owned());
-        }
-        let base = self
-            .base_url
-            .as_ref()
-            .ok_or(PluginError::MarketplaceUnavailable)?;
-        let base = base.trim_end_matches('/');
-        if url.starts_with('/') {
-            Ok(format!("{base}{url}"))
+        let candidate = if url.starts_with("http://") || url.starts_with("https://") {
+            url.to_owned()
         } else {
-            Ok(format!("{base}/{url}"))
-        }
+            let base = self
+                .base_url
+                .as_ref()
+                .ok_or(PluginError::MarketplaceUnavailable)?;
+            let base = base.trim_end_matches('/');
+            if url.starts_with('/') {
+                format!("{base}{url}")
+            } else {
+                format!("{base}/{url}")
+            }
+        };
+        let validated = validate_marketplace_url(&candidate, true)?;
+        Ok(validated.to_string())
     }
 
     pub async fn list_plugins(&self) -> PluginResult<Vec<MarketplacePlugin>> {
         if let Some(base) = &self.base_url {
-            let url = format!("{}/api/v1/plugins", base.trim_end_matches('/'));
+            let raw = format!("{}/api/v1/plugins", base.trim_end_matches('/'));
+            let url = validate_marketplace_url(&raw, true)?.to_string();
             let response = self
                 .http
                 .get(&url)
@@ -95,11 +172,12 @@ impl MarketplaceClient {
             return Err(PluginError::InvalidPackage);
         }
         if let Some(base) = &self.base_url {
-            let url = format!(
+            let raw = format!(
                 "{}/api/v1/plugins/{}/versions",
                 base.trim_end_matches('/'),
                 plugin_id
             );
+            let url = validate_marketplace_url(&raw, true)?.to_string();
             let response = self
                 .http
                 .get(&url)
@@ -122,12 +200,14 @@ impl MarketplaceClient {
         &self,
         publisher_id: &str,
     ) -> PluginResult<Vec<MarketplacePublisherKey>> {
+        crate::plugins::signing::keys::validate_publisher_id(publisher_id)?;
         if let Some(base) = &self.base_url {
-            let url = format!(
+            let raw = format!(
                 "{}/api/v1/publishers/{}/keys",
                 base.trim_end_matches('/'),
                 publisher_id
             );
+            let url = validate_marketplace_url(&raw, true)?.to_string();
             let response = self
                 .http
                 .get(&url)
@@ -146,8 +226,13 @@ impl MarketplaceClient {
         Ok(Vec::new())
     }
 
-    /// Import active publisher keys from Marketplace into local trust store.
+    /// Import publisher keys from Marketplace into local trust store.
+    ///
+    /// Security invariant: unsigned remote feeds can NEVER inject new `"active"`
+    /// keys or overwrite bundled official `"runory"` root keys. Only revocations
+    /// of existing keys are accepted for `"runory"`.
     pub async fn sync_publisher_keys(&self, publisher_id: &str) -> PluginResult<usize> {
+        crate::plugins::signing::keys::validate_publisher_id(publisher_id)?;
         let keys = self.fetch_publisher_keys(publisher_id).await?;
         let mut imported = 0usize;
         for key in keys {
@@ -157,11 +242,19 @@ impl MarketplaceClient {
             {
                 continue;
             }
+            if publisher_id == crate::plugins::signing::official_keys::OFFICIAL_RUNORY_PUBLISHER
+                && key.status != "revoked"
+            {
+                // Never allow unsigned remote feeds to inject or overwrite official root keys.
+                continue;
+            }
             let status = if key.status == "revoked" {
                 "revoked"
             } else {
                 "active"
             };
+            self.repository
+                .upsert_publisher(&key.publisher_id, &key.publisher_id, "unknown")?;
             self.repository.upsert_publisher_key(
                 &key.key_id,
                 &key.publisher_id,
@@ -175,7 +268,8 @@ impl MarketplaceClient {
 
     pub async fn fetch_revocations(&self) -> PluginResult<Vec<RevocationEntry>> {
         if let Some(base) = &self.base_url {
-            let url = format!("{}/api/v1/security/revocations", base.trim_end_matches('/'));
+            let raw = format!("{}/api/v1/security/revocations", base.trim_end_matches('/'));
+            let url = validate_marketplace_url(&raw, true)?.to_string();
             let response = self
                 .http
                 .get(&url)

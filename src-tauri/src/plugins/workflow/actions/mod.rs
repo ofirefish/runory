@@ -73,6 +73,7 @@ pub struct ActionContext {
     pub host_version: Option<String>,
     pub session_id: Option<SessionId>,
     pub sessions: Option<Arc<ServerSessionManager>>,
+    pub bastion: Option<Arc<crate::connection::BastionSessionBridge>>,
     pub permission_service: Arc<PermissionService>,
     /// Package root for reading plugin-bundled template files.
     pub plugin_root: Option<PathBuf>,
@@ -155,14 +156,22 @@ impl ActionResult {
         if let Some(ref mut out) = self.stdout {
             *out = redact_secrets(out);
             if out.len() > MAX {
-                out.truncate(MAX);
+                let mut end = MAX;
+                while end > 0 && !out.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.truncate(end);
                 out.push_str("\n…[truncated]");
             }
         }
         if let Some(ref mut err) = self.stderr {
             *err = redact_secrets(err);
             if err.len() > MAX {
-                err.truncate(MAX);
+                let mut end = MAX;
+                while end > 0 && !err.is_char_boundary(end) {
+                    end -= 1;
+                }
+                err.truncate(end);
                 err.push_str("\n…[truncated]");
             }
         }
@@ -171,73 +180,16 @@ impl ActionResult {
     }
 }
 
-/// Redact common secret-bearing patterns from untrusted remote output.
+/// Redact secret-bearing patterns from untrusted remote output using Agent V3's
+/// semantic field-level redactor (handles multiple occurrences, PEM blocks,
+/// cloud/API tokens, JWTs, credential URIs, and key/value assignments).
 pub fn redact_secrets(input: &str) -> String {
-    let mut out = input.to_owned();
-    for (needle, replacement) in [
-        ("password=", "password=********"),
-        ("PASSWORD=", "PASSWORD=********"),
-        ("passwd=", "passwd=********"),
-        ("secret=", "secret=********"),
-        ("SECRET=", "SECRET=********"),
-        ("token=", "token=********"),
-        ("TOKEN=", "TOKEN=********"),
-        ("api_key=", "api_key=********"),
-        ("API_KEY=", "API_KEY=********"),
-        ("Authorization: Bearer ", "Authorization: Bearer ********"),
-        (
-            "-----BEGIN OPENSSH PRIVATE KEY-----",
-            "[REDACTED PRIVATE KEY]",
-        ),
-        ("-----BEGIN RSA PRIVATE KEY-----", "[REDACTED PRIVATE KEY]"),
-        ("-----BEGIN PRIVATE KEY-----", "[REDACTED PRIVATE KEY]"),
-    ] {
-        if let Some(idx) = out.find(needle) {
-            if needle.ends_with('=') || needle.ends_with(' ') {
-                let start = idx + needle.len();
-                let end = out[start..]
-                    .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',')
-                    .map(|n| start + n)
-                    .unwrap_or(out.len());
-                out.replace_range(idx..end, replacement);
-            } else {
-                // PEM header: drop until matching END or end of string.
-                let start = idx;
-                let end_marker = needle.replacen("BEGIN", "END", 1);
-                let end = out[start..]
-                    .find(&end_marker)
-                    .map(|n| start + n + end_marker.len())
-                    .unwrap_or(out.len());
-                out.replace_range(start..end, replacement);
-            }
-        }
-    }
-    out
+    crate::agent::redaction::redact_text(input).0
 }
 
-fn redact_json_secrets(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::String(s) => serde_json::Value::String(redact_secrets(&s)),
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.into_iter().map(redact_json_secrets).collect())
-        }
-        serde_json::Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (key, val) in map {
-                let key_l = key.to_ascii_lowercase();
-                if matches!(
-                    key_l.as_str(),
-                    "password" | "passphrase" | "secret" | "token" | "api_key" | "private_key"
-                ) {
-                    out.insert(key, serde_json::Value::String("********".into()));
-                } else {
-                    out.insert(key, redact_json_secrets(val));
-                }
-            }
-            serde_json::Value::Object(out)
-        }
-        other => other,
-    }
+pub(crate) fn redact_json_secrets(mut value: serde_json::Value) -> serde_json::Value {
+    crate::agent::redaction::redact_json_value(&mut value);
+    value
 }
 
 pub struct ActionRegistry {
@@ -331,7 +283,7 @@ mod redaction_tests {
             exit_code: Some(0),
         }
         .sanitize();
-        assert_eq!(result.outputs["api_key"], "********");
+        assert_eq!(result.outputs["api_key"], "[REDACTED]");
         assert!(!result.stdout.unwrap().contains("leak"));
     }
 }

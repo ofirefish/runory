@@ -326,6 +326,8 @@ impl CredentialService {
                 .await?;
             self.forget(profile_id, CredentialKind::BastionTargetPassword)
                 .await?;
+            self.forget(profile_id, CredentialKind::BaotaPanelPassword)
+                .await?;
         }
         Ok(())
     }

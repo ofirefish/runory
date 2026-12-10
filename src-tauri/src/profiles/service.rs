@@ -390,6 +390,31 @@ impl ProfileService {
         Ok(updated)
     }
 
+    pub async fn remember_baota_tls_fingerprint(
+        &self,
+        id: uuid::Uuid,
+        fingerprint: String,
+    ) -> AppResult<ServerProfile> {
+        let _guard = self.write_lock.lock().await;
+        let mut profiles = self.profiles.list().await?;
+        let profile = profiles
+            .iter_mut()
+            .find(|profile| profile.id == id)
+            .ok_or(AppError::ProfileNotFound)?;
+        match &mut profile.connection_route {
+            ConnectionRoute::BaotaPanel {
+                tls_fingerprint, ..
+            } => {
+                *tls_fingerprint = Some(fingerprint);
+            }
+            _ => return Err(AppError::InvalidProfile),
+        }
+        profile.updated_at = timestamp();
+        let updated = profile.clone();
+        self.profiles.save(&profiles).await?;
+        Ok(updated)
+    }
+
     pub async fn reorder(&self, request: ReorderProfilesRequest) -> AppResult<Vec<ServerProfile>> {
         let _guard = self.write_lock.lock().await;
         self.validate_group(request.group_id).await?;
@@ -447,6 +472,31 @@ fn validate_route(
         } => {
             if provider.trim().is_empty() {
                 return Err(AppError::InvalidProfile);
+            }
+            Ok(())
+        }
+        ConnectionRoute::BaotaPanel {
+            panel_url,
+            panel_username,
+            tls_fingerprint,
+        } => {
+            let trimmed = panel_url.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 512
+                || !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                || trimmed.chars().any(char::is_whitespace)
+            {
+                return Err(AppError::InvalidProfile);
+            }
+            if let Some(username) = panel_username {
+                if username.chars().count() > 255 {
+                    return Err(AppError::InvalidProfile);
+                }
+            }
+            if let Some(fp) = tls_fingerprint {
+                if fp.trim().is_empty() || fp.chars().count() > 128 {
+                    return Err(AppError::InvalidProfile);
+                }
             }
             Ok(())
         }

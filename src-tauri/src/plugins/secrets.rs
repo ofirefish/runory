@@ -21,12 +21,25 @@ use crate::plugins::error::{PluginError, PluginResult};
 #[async_trait]
 pub trait PluginSecretResolver: Send + Sync {
     async fn resolve(&self, secret_ref: &str) -> PluginResult<Zeroizing<String>>;
+
+    async fn resolve_for_plugin(
+        &self,
+        _plugin_id: &str,
+        secret_ref: &str,
+    ) -> PluginResult<Zeroizing<String>> {
+        self.resolve(secret_ref).await
+    }
+}
+
+struct SecretBindingEntry {
+    owner_plugin_id: Option<String>,
+    value: Zeroizing<String>,
 }
 
 /// In-memory binding map used by Core IPC and tests.
 #[derive(Default)]
 pub struct MapSecretResolver {
-    bindings: RwLock<HashMap<String, Zeroizing<String>>>,
+    bindings: RwLock<HashMap<String, SecretBindingEntry>>,
 }
 
 impl MapSecretResolver {
@@ -39,6 +52,15 @@ impl MapSecretResolver {
         secret_ref: impl Into<String>,
         value: Zeroizing<String>,
     ) -> PluginResult<()> {
+        self.bind_for_plugin(None, secret_ref, value).await
+    }
+
+    pub async fn bind_for_plugin(
+        &self,
+        owner_plugin_id: Option<String>,
+        secret_ref: impl Into<String>,
+        value: Zeroizing<String>,
+    ) -> PluginResult<()> {
         let secret_ref = secret_ref.into();
         validate_secret_ref_shape(&secret_ref)?;
         if value.is_empty() || value.len() > 256 * 1024 || value.contains('\0') {
@@ -46,7 +68,13 @@ impl MapSecretResolver {
                 "secret value empty, too large, or contains NUL".into(),
             ));
         }
-        self.bindings.write().await.insert(secret_ref, value);
+        self.bindings.write().await.insert(
+            secret_ref,
+            SecretBindingEntry {
+                owner_plugin_id,
+                value,
+            },
+        );
         Ok(())
     }
 
@@ -60,10 +88,11 @@ impl MapSecretResolver {
     pub async fn list_refs(&self) -> Vec<SecretBindingMeta> {
         let guard = self.bindings.read().await;
         let mut out: Vec<_> = guard
-            .keys()
-            .map(|r| SecretBindingMeta {
+            .iter()
+            .map(|(r, entry)| SecretBindingMeta {
                 secret_ref: r.clone(),
                 redacted: redact_secret_ref(r),
+                plugin_id: entry.owner_plugin_id.clone(),
             })
             .collect();
         out.sort_by(|a, b| a.secret_ref.cmp(&b.secret_ref));
@@ -83,8 +112,28 @@ impl PluginSecretResolver for MapSecretResolver {
             .read()
             .await
             .get(secret_ref)
-            .cloned()
+            .map(|entry| entry.value.clone())
             .ok_or_else(|| PluginError::WorkflowValidation("secret reference not bound".into()))
+    }
+
+    async fn resolve_for_plugin(
+        &self,
+        plugin_id: &str,
+        secret_ref: &str,
+    ) -> PluginResult<Zeroizing<String>> {
+        validate_secret_ref_shape(secret_ref)?;
+        let guard = self.bindings.read().await;
+        let entry = guard
+            .get(secret_ref)
+            .ok_or_else(|| PluginError::WorkflowValidation("secret reference not bound".into()))?;
+        if let Some(owner) = &entry.owner_plugin_id {
+            if owner != plugin_id {
+                return Err(PluginError::PermissionDenied(format!(
+                    "secret.reference (scoped to {owner})"
+                )));
+            }
+        }
+        Ok(entry.value.clone())
     }
 }
 
@@ -106,14 +155,29 @@ impl PluginSecretResolver for FailClosedSecretResolver {
 pub struct SecretBindingMeta {
     pub secret_ref: String,
     pub redacted: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginSecretBindRequest {
     pub secret_ref: String,
+    /// Optional plugin ID scope so other plugins cannot read this secret.
+    #[serde(default)]
+    pub plugin_id: Option<String>,
     /// Taken and zeroized; never logged.
     pub value: String,
+}
+
+impl std::fmt::Debug for PluginSecretBindRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginSecretBindRequest")
+            .field("secret_ref", &redact_secret_ref(&self.secret_ref))
+            .field("plugin_id", &self.plugin_id)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]

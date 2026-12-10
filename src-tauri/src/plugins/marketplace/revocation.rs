@@ -35,8 +35,10 @@ pub fn apply_revocation_feed(
                 )?;
             }
         } else if entry.kind == "publisher_key" {
-            // target_id encodes publisher_id/key_id as publisher_id#key_id
+            // target_id encodes publisher_id/key_id as publisher_id#key_id.
+            // Ensure parent publisher row exists before upserting key to satisfy FK constraint.
             if let Some((publisher_id, key_id)) = entry.target_id.split_once('#') {
+                repository.upsert_publisher(publisher_id, publisher_id, "unknown")?;
                 repository.upsert_publisher_key(key_id, publisher_id, "", "revoked")?;
             }
         }

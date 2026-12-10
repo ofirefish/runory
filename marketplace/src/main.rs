@@ -258,19 +258,90 @@ fn seed_if_empty(conn: &Connection, root: &Path) {
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn authorize_admin(token_header: Option<&str>) -> bool {
+    let expected = std::env::var("MARKETPLACE_ADMIN_TOKEN")
+        .or_else(|_| std::env::var("RUNORY_MARKETPLACE_ADMIN_TOKEN"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    match (expected, token_header.map(str::trim)) {
+        (Some(exp), Some(got)) => constant_time_eq(exp.as_bytes(), got.as_bytes()),
+        _ => false,
+    }
+}
+
+fn is_valid_plugin_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (3..=128).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase().then_some(()).or_else(|| bytes[0].is_ascii_digit().then_some(())).is_some()
+        && !id.ends_with('.')
+        && !id.ends_with('-')
+        && !id.contains("..")
+        && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+}
+
+fn is_valid_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && !version.contains("..")
+        && !version.contains('/')
+        && !version.contains('\\')
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
 fn handle_client(mut stream: TcpStream, state: &AppState) -> std::io::Result<()> {
-    let (method, path, body) = match read_http_request(&mut stream) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+    let (method, path, admin_token, body) = match read_http_request(&mut stream) {
         Ok(v) => v,
         Err(_) => {
-            return write_response(&mut stream, 400, "application/json", b"{\"error\":\"bad_request\"}");
+            return write_response(
+                &mut stream,
+                400,
+                "application/json",
+                b"{\"error\":\"bad_request\"}",
+                false,
+            );
         }
     };
 
+    let is_admin_route = path.starts_with("/api/v1/admin/");
     if method == "OPTIONS" {
+        if is_admin_route {
+            return write_response(&mut stream, 403, "application/json", b"{\"error\":\"forbidden\"}", false);
+        }
         return write_cors_preflight(&mut stream);
     }
     if method != "GET" && method != "POST" {
-        return write_response(&mut stream, 405, "application/json", b"{\"error\":\"method\"}");
+        return write_response(
+            &mut stream,
+            405,
+            "application/json",
+            b"{\"error\":\"method\"}",
+            !is_admin_route,
+        );
+    }
+    if is_admin_route && !authorize_admin(admin_token.as_deref()) {
+        return write_response(
+            &mut stream,
+            401,
+            "application/json",
+            b"{\"error\":\"unauthorized\"}",
+            false,
+        );
     }
 
     let (status, body) = match (method.as_str(), path.as_str()) {
@@ -374,19 +445,22 @@ fn handle_client(mut stream: TcpStream, state: &AppState) -> std::io::Result<()>
         }
         _ => (404, b"{\"error\":\"not_found\"}".to_vec()),
     };
-    write_response(&mut stream, status, "application/json", &body)
+    write_response(&mut stream, status, "application/json", &body, !is_admin_route)
 }
 
 fn status_label(code: u16) -> &'static str {
     match code {
         400 => "invalid",
+        401 => "unauthorized",
         409 => "version_immutable",
         413 => "too_large",
         _ => "error",
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>)> {
+fn read_http_request(
+    stream: &mut TcpStream,
+) -> std::io::Result<(String, String, Option<String>, Vec<u8>)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     let header_end = loop {
@@ -418,6 +492,7 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<(String, String,
     let method = parts.next().unwrap_or("GET").to_owned();
     let path = parts.next().unwrap_or("/").to_owned();
     let content_length = parse_content_length(&header).unwrap_or(0);
+    let admin_token = parse_header_value(&header, "x-runory-marketplace-token");
     if content_length > MAX_BODY_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -439,7 +514,7 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<(String, String,
         }
     }
     body.truncate(content_length);
-    Ok((method, path, body))
+    Ok((method, path, admin_token, body))
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -447,10 +522,15 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn parse_content_length(header: &str) -> Option<usize> {
-    for line in header.lines() {
-        let lower = line.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("content-length:") {
-            return rest.trim().parse().ok();
+    parse_header_value(header, "content-length")?.parse().ok()
+}
+
+fn parse_header_value(header: &str, name_lower: &str) -> Option<String> {
+    for line in header.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name_lower) {
+                return Some(v.trim().to_owned());
+            }
         }
     }
     None
@@ -459,7 +539,7 @@ fn parse_content_length(header: &str) -> Option<usize> {
 fn write_cors_preflight(stream: &mut TcpStream) -> std::io::Result<()> {
     let header = "HTTP/1.1 204 No Content\r\n\
 Access-Control-Allow-Origin: *\r\n\
-Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+Access-Control-Allow-Methods: GET, OPTIONS\r\n\
 Access-Control-Allow-Headers: Content-Type\r\n\
 Content-Length: 0\r\n\
 Connection: close\r\n\r\n";
@@ -471,19 +551,27 @@ fn write_response(
     status: u16,
     content_type: &str,
     body: &[u8],
+    allow_cors: bool,
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
         _ => "Error",
     };
+    let cors = if allow_cors {
+        "Access-Control-Allow-Origin: *\r\n"
+    } else {
+        ""
+    };
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cors}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -594,39 +682,41 @@ fn list_publisher_keys(state: &AppState, publisher_id: &str) -> Vec<PublisherKey
 
 fn publish_package(state: &AppState, body: &[u8]) -> Result<Vec<u8>, u16> {
     let req: PublishRequest = serde_json::from_slice(body).map_err(|_| 400u16)?;
-    if req.plugin_id.trim().is_empty()
-        || req.version.trim().is_empty()
+    let plugin_id = req.plugin_id.trim();
+    let version = req.version.trim();
+    if !is_valid_plugin_id(plugin_id)
+        || !is_valid_version(version)
         || req.publisher_id.trim().is_empty()
         || req.name.trim().is_empty()
     {
         return Err(400);
     }
     let package_bytes = B64.decode(req.package_base64.as_bytes()).map_err(|_| 400u16)?;
-    if package_bytes.is_empty() || package_bytes.len() > 50 * 1024 * 1024 {
+    if package_bytes.is_empty() {
+        return Err(400);
+    }
+    if package_bytes.len() > 50 * 1024 * 1024 {
         return Err(413);
     }
     let digest = Sha256::digest(&package_bytes);
     let sha256 = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let rel = format!(
-        "packages/{}/{}/plugin.runory-plugin",
-        req.plugin_id, req.version
-    );
+    let rel = format!("packages/{plugin_id}/{version}/plugin.runory-plugin");
     let abs = state.root.join(&rel);
-    if let Some(parent) = abs.parent() {
-        fs::create_dir_all(parent).map_err(|_| 500u16)?;
-    }
 
     {
         let db = state.db.lock().map_err(|_| 500u16)?;
         let exists: i64 = db
             .query_row(
                 "SELECT COUNT(1) FROM plugin_versions WHERE plugin_id = ?1 AND version = ?2",
-                params![req.plugin_id, req.version],
+                params![plugin_id, version],
                 |r| r.get(0),
             )
             .unwrap_or(0);
         if exists > 0 {
             return Err(409);
+        }
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).map_err(|_| 500u16)?;
         }
         fs::write(&abs, &package_bytes).map_err(|_| 500u16)?;
         let permissions_json =
@@ -721,7 +811,7 @@ fn serve_download(
     let db = state.db.lock().unwrap();
     let row: Result<(String, String), _> = if let Some(version) = version {
         db.query_row(
-            "SELECT package_path, package_sha256 FROM plugin_versions WHERE plugin_id = ?1 AND version = ?2",
+            "SELECT package_path, package_sha256 FROM plugin_versions WHERE plugin_id = ?1 AND version = ?2 AND status = 'published'",
             params![plugin_id, version],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -729,18 +819,18 @@ fn serve_download(
         db.query_row(
             "SELECT v.package_path, v.package_sha256 FROM plugin_versions v
              INNER JOIN plugins p ON p.id = v.plugin_id AND p.latest_version = v.version
-             WHERE p.id = ?1",
+             WHERE p.id = ?1 AND v.status = 'published'",
             params![plugin_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
     };
     drop(db);
     let Ok((rel, _sha)) = row else {
-        return write_response(stream, 404, "application/json", b"{\"error\":\"missing\"}");
+        return write_response(stream, 404, "application/json", b"{\"error\":\"missing\"}", true);
     };
     let path = state.root.join(rel);
     let Ok(bytes) = fs::read(&path) else {
-        return write_response(stream, 404, "application/json", b"{\"error\":\"file\"}");
+        return write_response(stream, 404, "application/json", b"{\"error\":\"file\"}", true);
     };
-    write_response(stream, 200, "application/octet-stream", &bytes)
+    write_response(stream, 200, "application/octet-stream", &bytes, true)
 }

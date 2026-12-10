@@ -4,6 +4,7 @@
 //! Only returns mime + bytes for validated package-relative assets.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,8 +12,10 @@ use base64::Engine;
 use serde::Serialize;
 
 use crate::plugins::error::{PluginError, PluginResult};
-use crate::plugins::installer::package::safe_join;
-use crate::plugins::manifest::logo::{logo_mime_type, validate_logo_file, MAX_LOGO_BYTES};
+use crate::plugins::installer::package::safe_join_existing;
+use crate::plugins::manifest::logo::{
+    has_valid_logo_magic_bytes, logo_mime_type, validate_logo_file, MAX_LOGO_BYTES,
+};
 use crate::plugins::registry::PluginRegistryService;
 
 #[derive(Debug, Clone, Serialize)]
@@ -38,7 +41,12 @@ impl PluginAssetResolver {
         plugin_id: &str,
         logo_path: &str,
     ) -> PluginResult<ResolvedPluginAsset> {
-        let (record, _manifest) = self.registry.require_enabled(plugin_id)?;
+        let (record, manifest) = self.registry.require_enabled(plugin_id)?;
+        if manifest.logo.as_deref() != Some(logo_path) {
+            return Err(PluginError::InvalidManifest(
+                "requested logo does not match manifest logo".into(),
+            ));
+        }
         Self::resolve_logo_from_install(Path::new(&record.install_path), logo_path)
     }
 
@@ -48,14 +56,18 @@ impl PluginAssetResolver {
         install_path: &Path,
         logo_path: &str,
     ) -> PluginResult<ResolvedPluginAsset> {
-        validate_logo_file(install_path, logo_path)?;
-        let path = safe_join(install_path, logo_path)?;
-        let meta = fs::metadata(&path).map_err(|_| PluginError::NotFound)?;
-        if !meta.is_file() || meta.len() > MAX_LOGO_BYTES {
+        let trimmed = logo_path.trim();
+        validate_logo_file(install_path, trimmed)?;
+        let path = safe_join_existing(install_path, trimmed)?;
+        let file = fs::File::open(&path).map_err(|_| PluginError::NotFound)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_LOGO_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|_| PluginError::Storage)?;
+        if bytes.len() as u64 > MAX_LOGO_BYTES || !has_valid_logo_magic_bytes(trimmed, &bytes) {
             return Err(PluginError::InvalidManifest("logo asset is invalid".into()));
         }
-        let bytes = fs::read(&path).map_err(|_| PluginError::Storage)?;
-        let mime_type = logo_mime_type(logo_path).unwrap_or("image/png").to_owned();
+        let mime_type = logo_mime_type(trimmed).unwrap_or("image/png").to_owned();
         let data_url = format!(
             "data:{mime_type};base64,{}",
             base64::engine::general_purpose::STANDARD.encode(&bytes)

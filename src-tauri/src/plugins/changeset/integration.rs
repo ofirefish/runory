@@ -132,7 +132,8 @@ fn action_plan_to_operations(plan: &ActionPlan) -> Vec<PluginPlannedOperation> {
 pub fn map_plan_to_change_steps(plan: &WorkflowPlan) -> ChangeSetMapping {
     let mut mapping = ChangeSetMapping::default();
     for step in &plan.steps {
-        let mut step_covered = false;
+        let mut step_has_changeset_draft = false;
+        let mut step_has_non_changeset_mutation = false;
         for change in &step.plan.changes {
             if !planned_change_is_mutating(change) {
                 continue;
@@ -142,7 +143,9 @@ pub fn map_plan_to_change_steps(plan: &WorkflowPlan) -> ChangeSetMapping {
                 PlannedChange::RemoteFileWrite { .. }
                 | PlannedChange::RemoteFileDelete { .. }
                 | PlannedChange::PackageInstall { .. }
-                | PlannedChange::DatabaseMigration { .. } => {}
+                | PlannedChange::DatabaseMigration { .. } => {
+                    step_has_non_changeset_mutation = true;
+                }
                 PlannedChange::RemoteCommand {
                     executable,
                     args,
@@ -150,11 +153,15 @@ pub fn map_plan_to_change_steps(plan: &WorkflowPlan) -> ChangeSetMapping {
                 } if is_plugin_managed_systemctl_change(executable, args)
                     || is_plugin_managed_python_collectstatic(executable, args)
                     || is_plugin_managed_git_change(executable, args)
-                    || is_plugin_managed_python_setup_change(executable, args) => {}
+                    || is_plugin_managed_python_setup_change(executable, args)
+                    || is_plugin_managed_docker_change(executable, args) =>
+                {
+                    step_has_non_changeset_mutation = true;
+                }
                 other => match change_to_draft(other) {
                     Some(draft) => {
                         mapping.drafts.push(draft);
-                        step_covered = true;
+                        step_has_changeset_draft = true;
                     }
                     None => {
                         mapping
@@ -164,7 +171,9 @@ pub fn map_plan_to_change_steps(plan: &WorkflowPlan) -> ChangeSetMapping {
                 },
             }
         }
-        if step_covered {
+        // Only mark a step as fully covered by ChangeSet when it has no
+        // non-ChangeSet mutations (e.g. composite `release.activate` must still run).
+        if step_has_changeset_draft && !step_has_non_changeset_mutation {
             mapping.covered_step_ids.push(step.step_id.clone());
         }
     }
@@ -189,10 +198,28 @@ fn is_plugin_managed_python_collectstatic(executable: &str, args: &[String]) -> 
 }
 
 fn is_plugin_managed_git_change(executable: &str, args: &[String]) -> bool {
-    executable.to_ascii_lowercase() == "git"
+    let exe = executable
+        .trim()
+        .to_ascii_lowercase();
+    let base = exe.rsplit('/').next().unwrap_or(exe.as_str());
+    if base != "git" || args.iter().any(|a| a == "-c") {
+        return false;
+    }
+    let subcmd = if args.first().map(|s| s.as_str()) == Some("-C") {
+        args.get(2).map(|s| s.as_str())
+    } else {
+        args.first().map(|s| s.as_str())
+    };
+    matches!(subcmd, Some("clone" | "fetch" | "checkout" | "pull"))
+}
+
+fn is_plugin_managed_docker_change(executable: &str, args: &[String]) -> bool {
+    let exe = executable.trim().to_ascii_lowercase();
+    let base = exe.rsplit('/').next().unwrap_or(exe.as_str());
+    base == "docker"
         && matches!(
             args.first().map(|s| s.as_str()),
-            Some("clone" | "fetch" | "checkout" | "pull")
+            Some("start" | "stop" | "restart" | "pull")
         )
 }
 
@@ -256,7 +283,7 @@ pub async fn draft_plugin_changeset(
     changes: &ChangeSetService,
     policies: &AgentPolicyService,
     session_id: Uuid,
-    server_id: Uuid,
+    target: PolicyTarget,
 ) -> PluginResult<ChangeSet> {
     if mapping.drafts.is_empty() {
         return Err(PluginError::PolicyDenied);
@@ -277,11 +304,7 @@ pub async fn draft_plugin_changeset(
             drafted.version,
             policies,
             PolicyCheckContext {
-                target: PolicyTarget {
-                    server_id,
-                    group_id: None,
-                    environment: None,
-                },
+                target,
                 target_count: 1,
                 execution_strategy: PolicyExecutionStrategy::Sequential,
                 source: PolicyInvocationSource::AgentRuntime,

@@ -45,6 +45,7 @@ impl ConnectionResolver {
                 asset_id: asset_id.clone(),
                 account_id: account_id.clone(),
             },
+            ConnectionRoute::BaotaPanel { .. } => ConnectionRouteSummary::Direct,
         }
     }
 
@@ -101,6 +102,7 @@ impl ConnectionResolver {
                     account_id: account_id.clone(),
                 })
             }
+            ConnectionRoute::BaotaPanel { .. } => Err(ConnectionError::BastionUnavailable),
         }
     }
 }

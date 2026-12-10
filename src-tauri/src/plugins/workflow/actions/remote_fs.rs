@@ -79,10 +79,7 @@ impl WorkflowAction for RemoteFsReadAction {
             .await?;
 
         let (sessions, session_id) = require_session(ctx)?;
-        let sftp = sessions
-            .sftp_channel(session_id)
-            .await
-            .map_err(|err| PluginError::RemoteExecution(format!("{err:?}")))?;
+        let sftp = super::util::open_sftp(ctx, &sessions, session_id).await?;
         let (path, content) = sftp
             .read_text(&parsed.path)
             .await
@@ -162,10 +159,7 @@ impl WorkflowAction for RemoteFsWriteAction {
             .await?;
 
         let (sessions, session_id) = require_session(ctx)?;
-        let sftp = sessions
-            .sftp_channel(session_id)
-            .await
-            .map_err(|err| PluginError::RemoteExecution(format!("{err:?}")))?;
+        let sftp = super::util::open_sftp(ctx, &sessions, session_id).await?;
         let (path, size) = sftp
             .write_text(&parsed.path, &parsed.content)
             .await
@@ -173,7 +167,8 @@ impl WorkflowAction for RemoteFsWriteAction {
         Ok(ActionResult::outputs_only(json!({
             "path": path,
             "size": size,
-        })))
+        }))
+        .sanitize())
     }
 }
 

@@ -90,14 +90,41 @@ impl WorkflowAction for TemplateRenderAction {
         let root = ctx.plugin_root.as_ref().ok_or_else(|| {
             PluginError::WorkflowValidation("plugin_root required for template.render".into())
         })?;
-        let template_path = root.join(&parsed.template);
-        if !template_path.starts_with(root) {
+        let template_path = crate::plugins::installer::package::safe_join_existing(
+            root,
+            &parsed.template,
+        )
+        .map_err(|err| match err {
+            PluginError::NotFound => {
+                PluginError::WorkflowValidation(format!("template file not found: {}", parsed.template))
+            }
+            _ => PluginError::WorkflowValidation("template path escapes plugin package".into()),
+        })?;
+        let mut raw_bytes = Vec::new();
+        {
+            use std::io::Read;
+            let file = std::fs::File::open(&template_path).map_err(|_| {
+                PluginError::WorkflowValidation(format!(
+                    "template file not found: {}",
+                    parsed.template
+                ))
+            })?;
+            file.take((1024 * 1024) + 1)
+                .read_to_end(&mut raw_bytes)
+                .map_err(|_| {
+                    PluginError::WorkflowValidation(format!(
+                        "template file unreadable: {}",
+                        parsed.template
+                    ))
+                })?;
+        }
+        if raw_bytes.len() > 1024 * 1024 {
             return Err(PluginError::WorkflowValidation(
-                "template path escapes plugin package".into(),
+                "template file exceeds 1 MiB limit".into(),
             ));
         }
-        let raw = std::fs::read_to_string(&template_path).map_err(|_| {
-            PluginError::WorkflowValidation(format!("template file not found: {}", parsed.template))
+        let raw = String::from_utf8(raw_bytes).map_err(|_| {
+            PluginError::WorkflowValidation("template file must be valid UTF-8".into())
         })?;
 
         let rendered = simple_replace(&raw, &parsed.variables)?;
@@ -111,10 +138,7 @@ impl WorkflowAction for TemplateRenderAction {
                 ));
             }
             let (sessions, session_id) = require_session(ctx, self.id())?;
-            let sftp = sessions
-                .sftp_channel(session_id)
-                .await
-                .map_err(|err| PluginError::RemoteExecution(format!("{err:?}")))?;
+            let sftp = super::util::open_sftp(ctx, &sessions, session_id).await?;
             sftp.write_text(dest, &rendered)
                 .await
                 .map_err(|err| PluginError::RemoteExecution(format!("{err:?}")))?;

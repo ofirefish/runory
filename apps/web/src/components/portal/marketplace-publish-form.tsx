@@ -71,6 +71,7 @@ export function MarketplacePublishForm({
   return (
     <form action={formAction} className="profile-form">
       <input type="hidden" name="locale" value={locale} />
+      {defaults?.pluginId && <input type="hidden" name="pluginId" value={defaults.pluginId} />}
 
       <div className="grid gap-4 sm:grid-cols-2">
         <label className="field-label">

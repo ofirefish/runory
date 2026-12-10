@@ -83,7 +83,17 @@ impl PluginRegistryService {
         let records = self.repository.list_active()?;
         let mut out = Vec::new();
         for record in records {
-            out.push(self.to_dto(&record).await?);
+            match self.to_dto(&record).await {
+                Ok(dto) => out.push(dto),
+                Err(error) => {
+                    tracing::warn!(
+                        plugin_id = %record.id,
+                        version = %record.version,
+                        error_code = error.code(),
+                        "skipping corrupted installed plugin during listing"
+                    );
+                }
+            }
         }
         Ok(out)
     }
@@ -149,12 +159,15 @@ impl PluginRegistryService {
             }
         }
 
-        if self.repository.get_active(&plugin_id)?.is_some() {
-            // Same version already active — reject blind overwrite.
-            if let Some(existing) = self.repository.get_active(&plugin_id)? {
-                if existing.version == version {
-                    return Err(PluginError::AlreadyInstalled);
-                }
+        if let Some(existing) = self.repository.get_active(&plugin_id)? {
+            if existing.version == version {
+                return Err(PluginError::AlreadyInstalled);
+            }
+            if matches!(
+                crate::plugins::manifest::version::compare_versions(&version, &existing.version),
+                Some(std::cmp::Ordering::Less)
+            ) {
+                return Err(PluginError::IncompatibleVersion);
             }
         }
 
@@ -252,10 +265,23 @@ impl PluginRegistryService {
         }) {
             return Err(PluginError::UpdatePermissionReviewRequired);
         }
+        let previous_enabled = self
+            .repository
+            .get_active(plugin_id)?
+            .map(|r| r.enabled)
+            .unwrap_or(record.enabled);
         self.invalidate_install_reviews(plugin_id)?;
         self.repository.set_active_version(plugin_id, version)?;
+        if !previous_enabled {
+            self.repository.set_enabled(plugin_id, false)?;
+        }
+        self.permissions.load_plugin(plugin_id).await?;
         self.write_version_hint(plugin_id, version);
-        self.to_dto(&record).await
+        let updated = self
+            .repository
+            .get_active(plugin_id)?
+            .unwrap_or(record);
+        self.to_dto(&updated).await
     }
 
     /// Compute permission expansion between installed and candidate manifests.
@@ -310,7 +336,9 @@ impl PluginRegistryService {
     pub fn load_manifest(&self, record: &InstalledPluginRecord) -> PluginResult<PluginManifest> {
         let bytes = fs::read(Path::new(&record.install_path).join("manifest.json"))
             .map_err(|_| PluginError::InvalidPackage)?;
-        parse_manifest_json(&bytes)
+        let manifest = parse_manifest_json(&bytes)?;
+        crate::plugins::manifest::validate_manifest(&manifest)?;
+        Ok(manifest)
     }
 
     pub(super) fn require_install_trust(

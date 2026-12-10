@@ -24,7 +24,7 @@ struct BastionTerminalSession {
 
 /// Holds bastion sessions that expose the same Terminal Channel contract as SSH
 /// without rewriting ServerSessionManager.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct BastionSessionBridge {
     sessions: Arc<RwLock<HashMap<SessionId, BastionTerminalSession>>>,
 }

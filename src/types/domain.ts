@@ -19,6 +19,15 @@ export type ConnectionRoute =
       clusterName?: string;
       /** Teleport: allow insecure TLS (dev only). */
       insecure?: boolean;
+    }
+  | {
+      type: "baotaPanel";
+      /** Full Baota login entry URL (http:// or https://). */
+      panelUrl: string;
+      /** Optional panel username used for same-origin form autofill. */
+      panelUsername?: string;
+      /** SHA-256 fingerprint of a user-trusted self-signed HTTPS certificate. */
+      tlsFingerprint?: string;
     };
 export type OsDistribution = "ubuntu" | "debian" | "fedora" | "centos" | "red-hat" | "rocky-linux" | "alma-linux" | "arch-linux" | "manjaro" | "open-suse" | "alpine-linux" | "amazon-linux" | "oracle-linux" | "linux-mint" | "kali-linux" | "gentoo" | "void-linux" | "nix-os" | "mac-os" | "free-bsd" | "linux";
 export type ServerProfile = { id: string; name: string; host: string; port: number; username: string; groupId: string | null; authMethod: AuthMethod; keySource?: KeySource; connectionRoute: ConnectionRoute; sortOrder: number; createdAt: string; updatedAt: string; lastConnectedAt?: string; osDistribution?: OsDistribution };
