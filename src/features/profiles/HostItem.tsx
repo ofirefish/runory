@@ -4,7 +4,7 @@ import { cn } from "../../lib/utils";
 import type { SessionState } from "../../types/session";
 import type { OsDistribution } from "../../types/domain";
 import { JumpHostIndicator } from "./JumpHostIndicator";
-import { OsLogo } from "./OsLogo";
+import { BaotaLogo, OsLogo } from "./OsLogo";
 
 type Labels = { viewDetails: string; edit: string; delete: string; moveUp: string; moveDown: string; more: string; status: string; connect?: string; drag?: string };
 const closeMenu = (event: MouseEvent<HTMLButtonElement>) => event.currentTarget.closest("details")?.removeAttribute("open");
@@ -16,7 +16,7 @@ function HostDefaultIcon({ state, statusLabel }: { state: SessionState; statusLa
   </span>;
 }
 
-export function HostItem({ name, address, labels, active = false, state = "idle", osDistribution, summary, jumpHostLabel, onViewDetails, onConnect, onEdit, onDelete, onMoveUp, onMoveDown, moveUpDisabled, moveDownDisabled, onDragPointerDown, dragging = false, dragDisabled = false, onCreateTunnel, tunnelLabel, pluginActions }: { name: string; address: string; labels: Labels; active?: boolean; state?: SessionState; osDistribution?: OsDistribution; summary?: string; jumpHostLabel?: string; onViewDetails: () => void; onConnect: () => void; onEdit: () => void; onDelete: () => void; onMoveUp?: () => void; onMoveDown?: () => void; moveUpDisabled?: boolean; moveDownDisabled?: boolean; onDragPointerDown?: PointerEventHandler<HTMLDivElement>; dragging?: boolean; dragDisabled?: boolean; onCreateTunnel?: () => void; tunnelLabel?: string; pluginActions?: { id: string; title: string; onSelect: () => void }[] }) {
+export function HostItem({ name, address, labels, active = false, state = "idle", osDistribution, brand, summary, jumpHostLabel, onViewDetails, onConnect, onEdit, onDelete, onMoveUp, onMoveDown, moveUpDisabled, moveDownDisabled, onDragPointerDown, dragging = false, dragDisabled = false, onCreateTunnel, tunnelLabel, pluginActions }: { name: string; address: string; labels: Labels; active?: boolean; state?: SessionState; osDistribution?: OsDistribution; brand?: "baota"; summary?: string; jumpHostLabel?: string; onViewDetails: () => void; onConnect: () => void; onEdit: () => void; onDelete: () => void; onMoveUp?: () => void; onMoveDown?: () => void; moveUpDisabled?: boolean; moveDownDisabled?: boolean; onDragPointerDown?: PointerEventHandler<HTMLDivElement>; dragging?: boolean; dragDisabled?: boolean; onCreateTunnel?: () => void; tunnelLabel?: string; pluginActions?: { id: string; title: string; onSelect: () => void }[] }) {
   const menu = useRef<HTMLDetailsElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   useEffect(() => {
@@ -34,7 +34,7 @@ export function HostItem({ name, address, labels, active = false, state = "idle"
       if (dragDisabled || !(event.target instanceof Element) || event.target.closest("button:not(.host-select),details,a,input,select,textarea")) return;
       onDragPointerDown?.(event);
     }}>
-    <button type="button" className="host-select" aria-pressed={active} onDoubleClick={onConnect} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); onConnect(); } }}>{osDistribution ? <OsLogo distribution={osDistribution} state={state} statusLabel={labels.status} /> : <HostDefaultIcon state={state} statusLabel={labels.status} />}<span className="host-copy"><span className="host-name-row"><span className="host-name" title={name}>{name}</span>{jumpHostLabel && <JumpHostIndicator label={jumpHostLabel} />}</span><span className="host-address" title={address}>{address}</span></span></button>
+    <button type="button" className="host-select" aria-pressed={active} onDoubleClick={onConnect} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); onConnect(); } }}>{brand === "baota" ? <BaotaLogo state={state} statusLabel={labels.status} /> : osDistribution ? <OsLogo distribution={osDistribution} state={state} statusLabel={labels.status} /> : <HostDefaultIcon state={state} statusLabel={labels.status} />}<span className="host-copy"><span className="host-name-row"><span className="host-name" title={name}>{name}</span>{jumpHostLabel && <JumpHostIndicator label={jumpHostLabel} />}</span><span className="host-address" title={address}>{address}</span></span></button>
     {summary && <div className="server-host-meta"><span className={cn("server-host-state", `status-${state}`)}>{labels.status}</span><span className="server-host-auth">{summary}</span>{labels.connect && <button type="button" className="server-host-connect" aria-label={`${labels.connect}: ${name}`} title={labels.connect} onClick={onConnect}><SquareTerminal size={15} aria-hidden="true" /></button>}</div>}
     <details ref={menu} className="item-menu host-menu" onToggle={(event) => setMenuOpen(event.currentTarget.open)}><summary aria-label={labels.more} title={labels.more}><MoreHorizontal size={16} /></summary><div className="item-menu-popover" role="menu">
       <button type="button" role="menuitem" onClick={(event) => { closeMenu(event); onViewDetails(); }}><Info size={14} />{labels.viewDetails}</button>

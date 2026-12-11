@@ -103,7 +103,7 @@ export function ServerManagement({ query, onQueryChange, onConnectProfile, onCre
     return <HostItem key={profile.id}
       name={profile.name}
       address={isBaota ? connectionRoute.panelUrl : `${profile.username}@${profile.host}${profile.port === 22 ? "" : `:${profile.port}`}`}
-      active={selectedProfileId === profile.id} state={state} osDistribution={profile.osDistribution}
+      active={selectedProfileId === profile.id} state={state} osDistribution={profile.osDistribution} brand={isBaota ? "baota" : undefined}
       summary={isBaota ? t("profile.routeBaota") : `${t(profile.authMethod === "password" ? "profile.password" : "profile.privateKey")}${profile.connectionRoute.type === "jumpHost" ? ` · ${t("profile.routeJumpHost")}` : ""}`}
       jumpHostLabel={profile.connectionRoute.type === "jumpHost" ? jumpProfile ? t("profile.jumpHostIndicatorNamed", { name: jumpProfile.name }) : t("profile.jumpHostIndicator") : undefined}
       labels={{ viewDetails: t("serverManagement.viewDetails"), edit: t("profile.editTitle"), delete: t("profile.deleteTitle"), moveUp: t("profile.moveUp", { name: profile.name }), moveDown: t("profile.moveDown", { name: profile.name }), more: t("common.moreActions"), status: t(`status.${state}`), connect: t("serverManagement.openSession"), drag: t("serverManagement.dragHost", { name: profile.name }) }}

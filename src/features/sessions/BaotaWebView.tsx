@@ -1,8 +1,9 @@
-import { Globe, Loader2 } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { appErrorCode } from "../../lib/app-error";
 import { hideBaotaPanelWebview, showBaotaPanelWebview } from "../../lib/tauri/baota";
+import { BaotaIcon } from "../profiles/OsLogo";
 
 const OVERLAY_SELECTOR =
   '[role="dialog"], [role="alertdialog"], [role="menu"], [data-radix-popper-content-wrapper]';
@@ -106,7 +107,7 @@ export function BaotaWebView({
     >
       {errorCode ? (
         <div className="max-w-md space-y-2 px-6 text-center">
-          <Globe size={24} className="mx-auto text-[hsl(var(--muted))]" aria-hidden="true" />
+          <BaotaIcon size={24} className="mx-auto text-[#20a53a]" />
           <p className="text-sm text-red-500">
             {t(`baota.errors.${errorCode}`, { defaultValue: t("baota.errors.DEFAULT") })}
           </p>

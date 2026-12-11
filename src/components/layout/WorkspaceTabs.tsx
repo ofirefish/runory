@@ -2,7 +2,7 @@ import { X } from "lucide-react";
 import { useEffect, useRef, type MouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { JumpHostIndicator } from "../../features/profiles/JumpHostIndicator";
-import { OsLogo } from "../../features/profiles/OsLogo";
+import { BaotaLogo, OsLogo } from "../../features/profiles/OsLogo";
 import type { SessionTab } from "../../stores/session-store";
 import type { ServerProfile } from "../../types/domain";
 
@@ -34,7 +34,11 @@ export function WorkspaceTabs({ tabs, profiles, activeTabId, onSelect, onClose, 
           : t("profile.jumpHostIndicator");
         return <div key={tab.id} className={`workspace-tab ${active ? "active" : ""}`} onContextMenu={(event) => onContextMenu(event, tab.id)}>
           <button type="button" className="workspace-tab-select" aria-current={active ? "page" : undefined} title={title} onClick={() => onSelect(tab.id)}>
-            {profile?.osDistribution ? <OsLogo plain distribution={profile.osDistribution} state={tab.state} statusLabel={t(`status.${tab.state}`)} /> : <span className={`workspace-tab-status status-${tab.state}`} aria-label={t(`status.${tab.state}`)} />}
+            {profile?.connectionRoute.type === "baotaPanel"
+              ? <BaotaLogo plain state={tab.state} statusLabel={t(`status.${tab.state}`)} />
+              : profile?.osDistribution
+                ? <OsLogo plain distribution={profile.osDistribution} state={tab.state} statusLabel={t(`status.${tab.state}`)} />
+                : <span className={`workspace-tab-status status-${tab.state}`} aria-label={t(`status.${tab.state}`)} />}
             {profile?.connectionRoute.type === "jumpHost" && <JumpHostIndicator label={jumpHostLabel} />}
             <span>{title}</span>
           </button>

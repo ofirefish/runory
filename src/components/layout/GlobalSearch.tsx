@@ -1,7 +1,7 @@
 import { ArrowUpRight, Search } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { OsLogo } from "../../features/profiles/OsLogo";
+import { BaotaLogo, OsLogo } from "../../features/profiles/OsLogo";
 import { filterProfiles } from "../../features/profiles/search";
 import { useCatalogStore } from "../../stores/catalog-store";
 import { Popover, PopoverAnchor, PopoverContent } from "../ui/popover";
@@ -86,7 +86,9 @@ export function GlobalSearch({ onOpenProfile }: { onOpenProfile: (profileId: str
           const address = `${profile.username}@${profile.host}:${profile.port}`;
           return <button key={profile.id} id={`${listId}-${index}`} type="button" role="option" aria-selected={index === selectedIndex} tabIndex={-1} className="global-search-result"
             onMouseDown={(event) => event.preventDefault()} onMouseEnter={() => setSelectedId(profile.id)} onClick={() => openProfile(profile.id)}>
-            <OsLogo plain distribution={profile.osDistribution ?? "linux"} state="idle" statusLabel={t("status.idle")} />
+            {profile.connectionRoute.type === "baotaPanel"
+              ? <BaotaLogo plain state="idle" statusLabel={t("status.idle")} />
+              : <OsLogo plain distribution={profile.osDistribution ?? "linux"} state="idle" statusLabel={t("status.idle")} />}
             <span className="global-search-result-text">
               <span className="global-search-result-title">
                 <small title={groupName}>{groupName}</small>

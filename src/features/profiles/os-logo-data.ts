@@ -3,6 +3,7 @@ import almaLinux from "../../assets/os-logos/alma-linux.svg?url";
 import alpineLinux from "../../assets/os-logos/alpine-linux.svg?url";
 import amazonLinux from "../../assets/os-logos/amazon-linux.svg?url";
 import archLinux from "../../assets/os-logos/arch-linux.svg?url";
+import baota from "../../assets/os-logos/baota.svg?url";
 import centos from "../../assets/os-logos/centos.svg?url";
 import debian from "../../assets/os-logos/debian.svg?url";
 import fedora from "../../assets/os-logos/fedora.svg?url";
@@ -22,6 +23,8 @@ import ubuntu from "../../assets/os-logos/ubuntu.svg?url";
 import voidLinux from "../../assets/os-logos/void-linux.svg?url";
 
 export type LogoDefinition = { label: string; asset: string; color: string };
+
+export const baotaLogo: LogoDefinition = { label: "Baota", asset: baota, color: "#20a53a" };
 
 export const osLogoDictionary: Record<OsDistribution, LogoDefinition> = {
   ubuntu: { label: "Ubuntu", asset: ubuntu, color: "#e95420" },

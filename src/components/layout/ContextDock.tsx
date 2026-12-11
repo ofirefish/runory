@@ -1,6 +1,7 @@
-﻿import { FolderClosed, Globe, LayoutDashboard, PanelRightOpen, Rocket, ServerCog, SquareTerminal } from "lucide-react";
-import { lazy, Suspense, useState, type ReactNode } from "react";
+﻿import { FolderClosed, LayoutDashboard, PanelRightOpen, Rocket, ServerCog, SquareTerminal } from "lucide-react";
+import { lazy, Suspense, useState, type ComponentType, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { BaotaIcon } from "../../features/profiles/OsLogo";
 import { useContextPanelStore } from "../context-panel/context-panel-store";
 import type { WorkspaceView } from "./workspace-view";
 import { PluginWorkspaceSection } from "../../features/plugins/workspace/PluginWorkspaceSection";
@@ -30,9 +31,9 @@ export function ContextDock({ view, terminalContent, sessionId, profileId, activ
   const panelVisible = useContextPanelStore((store) => store.visible);
   /** Keep the collapsed Context Panel reachable in the fixed tab-strip actions. */
   const showContextPanel = () => useContextPanelStore.getState().setVisible(true);
-  const allTabs: { id: WorkspaceView; icon: typeof SquareTerminal; label: string }[] = [
+  const allTabs: { id: WorkspaceView; icon: ComponentType<{ size?: number }>; label: string }[] = [
     { id: "terminal", icon: SquareTerminal, label: t("terminal.title") },
-    { id: "baota", icon: Globe, label: t("baota.tabTitle") },
+    { id: "baota", icon: BaotaIcon, label: t("baota.tabTitle") },
     { id: "files", icon: FolderClosed, label: t("files.title") },
     { id: "dashboard", icon: LayoutDashboard, label: t("dashboard.title") },
     { id: "operations", icon: ServerCog, label: t("operations.title") },

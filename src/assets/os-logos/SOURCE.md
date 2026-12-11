@@ -22,4 +22,8 @@ The Amazon Linux mark uses `amazonwebservices.svg` from `simple-icons@14.15.0`, 
 - File page: https://commons.wikimedia.org/wiki/File:Oracle_linux_logo.svg
 - Original author: Oracle Corporation
 
-All product names and logos remain trademarks of their respective owners. These assets are used only to identify the operating system reported by a user-managed server and do not imply endorsement.
+## Baota Panel
+
+`baota.svg` is a single-color vector mark derived from the official Baota Panel (宝塔面板) emblem on `https://www.bt.cn/static/astro/icon/logo.svg`, adapted to the same monochrome mask format used by the operating system marks in this directory.
+
+All product names and logos remain trademarks of their respective owners. These assets are used only to identify the operating system or management panel of a user-managed server and do not imply endorsement.

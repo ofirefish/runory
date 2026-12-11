@@ -16,6 +16,7 @@ import {
   trustBaotaTlsCertificate,
 } from "../../lib/tauri/baota";
 import type { ServerProfile } from "../../types/domain";
+import { BaotaIcon } from "../profiles/OsLogo";
 
 type Stage =
   | { kind: "preparing" }
@@ -125,10 +126,13 @@ export function BaotaConnectionDialog({
     >
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>
-            {t(mode === "reconnect" ? "baota.reconnectTitle" : "baota.dialogTitle", {
-              name: profile.name,
-            })}
+          <DialogTitle className="flex items-center gap-2">
+            <BaotaIcon size={18} className="text-[#20a53a]" />
+            <span>
+              {t(mode === "reconnect" ? "baota.reconnectTitle" : "baota.dialogTitle", {
+                name: profile.name,
+              })}
+            </span>
           </DialogTitle>
         </DialogHeader>
 
