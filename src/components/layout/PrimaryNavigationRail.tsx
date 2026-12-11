@@ -1,5 +1,6 @@
 import { Cable, Puzzle, Server, Settings } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { Tooltip } from "../ui/tooltip";
 import { UserMenu } from "./UserMenu";
 
 export type PrimaryNavItem = "servers" | "sessions" | "tunnels" | "plugins";
@@ -30,24 +31,25 @@ export function PrimaryNavigationRail({
     <nav className={`primary-rail ${mobileOpen ? "mobile-open" : ""}`} aria-label={t("shell.primaryNavigation")}>
       <div className="rail-items">
         {items.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            className={active === item.id ? "active" : ""}
-            onClick={() => onSelect(item.id)}
-            aria-current={active === item.id ? "page" : undefined}
-            title={item.label}
-          >
-            <item.icon size={20} />
-            <span>{item.label}</span>
-          </button>
+          <Tooltip key={item.id} content={item.label} side="right">
+            <button
+              type="button"
+              className={active === item.id ? "active" : ""}
+              onClick={() => onSelect(item.id)}
+              aria-current={active === item.id ? "page" : undefined}
+              aria-label={item.label}
+            >
+              <item.icon size={18} />
+            </button>
+          </Tooltip>
         ))}
       </div>
       <div className="rail-footer">
-        <button type="button" onClick={() => onSelect("settings")} aria-haspopup="dialog" title={t("sidebar.settings")}>
-          <Settings size={20} />
-          <span>{t("sidebar.settings")}</span>
-        </button>
+        <Tooltip content={t("sidebar.settings")} side="right">
+          <button type="button" onClick={() => onSelect("settings")} aria-haspopup="dialog" aria-label={t("sidebar.settings")}>
+            <Settings size={18} />
+          </button>
+        </Tooltip>
         <UserMenu
           onOpenAccount={onOpenAccount}
           onOpenAuth={onOpenAuth}

@@ -70,7 +70,7 @@ async function flushLazy() {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
-const nav = (key: string) => `.primary-rail button[title="${i18n.t(key)}"]`;
+const nav = (key: string) => `.primary-rail button[aria-label="${i18n.t(key)}"]`;
 const workspace = () => container.querySelector<HTMLElement>(".workspace-shell")!;
 
 beforeEach(async () => {

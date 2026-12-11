@@ -3,6 +3,7 @@ import { CreditCard, LogIn, LogOut, Settings, UserRound } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
+import { Tooltip } from "../ui/tooltip";
 import { cloudConfigured } from "../../lib/supabase/client";
 import {
   cloudSession,
@@ -104,15 +105,16 @@ export function UserMenu({ onOpenAccount, onOpenAuth, onOpenSettings, onOpenPric
   };
 
   return <Popover open={open} onOpenChange={(nextOpen) => { setOpen(nextOpen); if (nextOpen) setSignOutFailed(false); }}>
-    <PopoverTrigger asChild>
-      <button type="button" className="rail-user-trigger" aria-label={t("userMenu.open")} title={t("userMenu.open")}>
-        <span className="rail-avatar" aria-hidden="true">
-          {identity.avatarUrl ? <img src={identity.avatarUrl} alt="" /> : session ? <span>{avatarLabel}</span> : <UserRound size={19} />}
-          <i data-online={Boolean(session)} />
-        </span>
-        <span>{t("userMenu.label")}</span>
-      </button>
-    </PopoverTrigger>
+    <Tooltip content={t("userMenu.label")} side="right" disabled={open}>
+      <PopoverTrigger asChild>
+        <button type="button" className="rail-user-trigger" aria-label={t("userMenu.open")}>
+          <span className="rail-avatar" aria-hidden="true">
+            {identity.avatarUrl ? <img src={identity.avatarUrl} alt="" /> : session ? <span>{avatarLabel}</span> : <UserRound size={17} />}
+            <i data-online={Boolean(session)} />
+          </span>
+        </button>
+      </PopoverTrigger>
+    </Tooltip>
     <PopoverContent side="right" align="end" sideOffset={10} className="user-menu-popover">
       <header className="user-menu-identity">
         <span className="user-menu-avatar" aria-hidden="true">
