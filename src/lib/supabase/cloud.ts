@@ -301,10 +301,16 @@ export const updateMyCloudDisplayName = async (displayName: string): Promise<Clo
 };
 
 export const uploadCloudAvatar = async (userId: string, avatar: Blob): Promise<string> => {
-  const path = `${userId}/${crypto.randomUUID()}.webp`;
+  const contentType = avatar.type === "image/png"
+    ? "image/png"
+    : avatar.type === "image/jpeg"
+      ? "image/jpeg"
+      : "image/webp";
+  const extension = contentType === "image/png" ? "png" : contentType === "image/jpeg" ? "jpg" : "webp";
+  const path = `${userId}/${crypto.randomUUID()}.${extension}`;
   const { error } = await client().storage.from("avatars").upload(path, avatar, {
     cacheControl: "3600",
-    contentType: "image/webp",
+    contentType,
     upsert: false,
   });
   if (error) throw error;

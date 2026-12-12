@@ -62,6 +62,11 @@ select is(
   1::bigint,
   'avatar updates use an owned immutable path'
 );
+select is(
+  (public.set_my_avatar('00000000-0000-0000-0000-000000000011/10000000-0000-0000-0000-000000000002.png', 1)).avatar_version,
+  2::bigint,
+  'avatar updates accept png when webview cannot encode webp'
+);
 select throws_ok(
   $$select public.set_my_avatar(null, 0)$$,
   '40001', 'avatar revision conflict', 'stale avatar revision fails closed'

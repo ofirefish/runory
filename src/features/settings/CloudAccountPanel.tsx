@@ -15,12 +15,14 @@ import {
   uploadCloudAvatar,
 } from "../../lib/supabase/cloud";
 import { clearCloudAvatarCache, loadCloudAvatar } from "../../lib/cloud-avatar";
+import { useCloudIdentityStore } from "../../stores/cloud-identity-store";
 import type { CloudUserProfile } from "../../types/cloud";
 import { prepareCloudAvatar } from "./cloud-account";
 
 export function CloudAccountPanel({ session }: { session: Session }) {
   const { t } = useTranslation();
   const fileInput = useRef<HTMLInputElement>(null);
+  const setSharedAvatarUrl = useCloudIdentityStore((store) => store.setAvatarUrl);
   const [profile, setProfile] = useState<CloudUserProfile | null>(null);
   const [displayName, setDisplayName] = useState("");
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
@@ -30,7 +32,9 @@ export function CloudAccountPanel({ session }: { session: Session }) {
   }, [t]);
 
   const refreshAvatarUrl = async (path: string | null, version: number) => {
-    setAvatarUrl(path ? await loadCloudAvatar(session.user.id, path, version) : null);
+    const nextUrl = path ? await loadCloudAvatar(session.user.id, path, version) : null;
+    setAvatarUrl(nextUrl);
+    setSharedAvatarUrl(nextUrl);
   };
 
   useEffect(() => {
@@ -63,10 +67,12 @@ export function CloudAccountPanel({ session }: { session: Session }) {
     if (!profile) return;
     setBusy(true);
     let uploadedPath: string | null = null;
+    let committed = false;
     try {
       const blob = await prepareCloudAvatar(file);
       uploadedPath = await uploadCloudAvatar(session.user.id, blob);
       const next = await setMyCloudAvatar(uploadedPath, profile.avatar_version);
+      committed = true;
       const oldPath = profile.avatar_path;
       setProfile(next);
       await refreshAvatarUrl(next.avatar_path, next.avatar_version);
@@ -74,7 +80,8 @@ export function CloudAccountPanel({ session }: { session: Session }) {
       window.dispatchEvent(new Event(cloudProfileUpdatedEvent));
       toast.success(t("cloud.profileSaved"));
     } catch {
-      if (uploadedPath) void deleteCloudAvatar(uploadedPath).catch(() => undefined);
+      // Only roll back storage when the profile pointer was never committed.
+      if (uploadedPath && !committed) void deleteCloudAvatar(uploadedPath).catch(() => undefined);
       showProfileError();
     } finally {
       if (fileInput.current) fileInput.current.value = "";
@@ -88,7 +95,9 @@ export function CloudAccountPanel({ session }: { session: Session }) {
     const oldPath = profile.avatar_path;
     try {
       const next = await setMyCloudAvatar(null, profile.avatar_version);
-      setProfile(next); setAvatarUrl(null);
+      setProfile(next);
+      setAvatarUrl(null);
+      setSharedAvatarUrl(null);
       void clearCloudAvatarCache(session.user.id).catch(() => undefined);
       void deleteCloudAvatar(oldPath).catch(() => undefined);
       window.dispatchEvent(new Event(cloudProfileUpdatedEvent));

@@ -17,7 +17,7 @@
       "visible": false,
       "backgroundColor": "#0f1a29"
     }],
-    "security": { "csp": "default-src 'self'; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src ipc: http://ipc.localhost https://*.supabase.co" }
+    "security": { "csp": "default-src 'self'; img-src 'self' asset: data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src ipc: http://ipc.localhost https://*.supabase.co" }
   },
   "bundle": {
     "active": true,
