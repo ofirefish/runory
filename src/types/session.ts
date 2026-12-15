@@ -55,7 +55,8 @@ export type CredentialKind =
   | "bastion-token"
   | "bastion-access-key"
   | "bastion-target-password"
-  | "baota-panel-password";
+  | "baota-panel-password"
+  | "jumpserver-web-password";
 
 export type CredentialStatus = {
   vaultInitialized: boolean;

@@ -179,7 +179,7 @@ pub fn run() {
                     }
                 }
                 for (label, child) in app_handle.webviews() {
-                    if label.starts_with("baota-panel-") {
+                    if label.starts_with("baota-panel-") || label.starts_with("jumpserver-luna-") {
                         let _ = child.close();
                     }
                 }
@@ -623,7 +623,11 @@ pub fn run() {
             commands::baota::save_baota_panel_password,
             commands::baota::baota_panel_webview_show,
             commands::baota::baota_panel_webview_hide,
-            commands::baota::baota_panel_webview_close
+            commands::baota::baota_panel_webview_close,
+            commands::baota::save_jumpserver_web_password,
+            commands::baota::jumpserver_luna_webview_show,
+            commands::baota::jumpserver_luna_webview_hide,
+            commands::baota::jumpserver_luna_webview_close
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|error| eprintln!("failed to run Runory: {error}"));

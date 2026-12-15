@@ -69,6 +69,7 @@ impl PortableCredentialVault {
             CredentialKind::BastionAccessKey => "bastion-access-key",
             CredentialKind::BastionTargetPassword => "bastion-target-password",
             CredentialKind::BaotaPanelPassword => "baota-panel-password",
+            CredentialKind::JumpServerWebPassword => "jumpserver-web-password",
         };
         format!("{prefix}:{profile_id}")
     }

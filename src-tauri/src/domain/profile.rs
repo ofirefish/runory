@@ -154,6 +154,22 @@ pub enum ConnectionRoute {
         /// Allow insecure TLS for Teleport proxy (development only; default false).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         insecure: bool,
+        /// JumpServer embedded Web Terminal (Luna) mode: opens `/luna/` inside the workspace webview.
+        #[serde(
+            default,
+            rename = "webLuna",
+            alias = "web_luna",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        web_luna: bool,
+        /// Optional JumpServer web login username used only for same-origin form autofill.
+        #[serde(
+            default,
+            rename = "webUsername",
+            alias = "web_username",
+            skip_serializing_if = "Option::is_none"
+        )]
+        web_username: Option<String>,
     },
     /// Baota (BT Panel) interactive WebSSH terminal route.
     /// Panel passwords live in CredentialVault; cookies remain volatile in memory.
@@ -334,6 +350,8 @@ mod tests {
                 cli_path: None,
                 cluster_name: None,
                 insecure: false,
+                web_luna: false,
+                web_username: None,
             }
         );
 
@@ -356,6 +374,8 @@ mod tests {
                 cli_path: None,
                 cluster_name: None,
                 insecure: false,
+                web_luna: false,
+                web_username: None,
             }
         );
 
@@ -379,6 +399,8 @@ mod tests {
                 cli_path: None,
                 cluster_name: None,
                 insecure: false,
+                web_luna: false,
+                web_username: None,
             }
         );
     }

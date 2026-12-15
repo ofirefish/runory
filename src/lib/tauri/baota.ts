@@ -68,3 +68,29 @@ export const closeBaotaPanelWebview = (profileId: string) =>
   invoke<void>("baota_panel_webview_close", {
     request: { profileId },
   });
+
+export const saveJumpServerWebPassword = (
+  profileId: string,
+  password: string | null,
+) =>
+  invoke<void>("save_jumpserver_web_password", {
+    request: { profileId, password },
+  });
+
+export const showJumpServerLunaWebview = (
+  profileId: string,
+  bounds: { x: number; y: number; width: number; height: number },
+) =>
+  invoke<void>("jumpserver_luna_webview_show", {
+    request: { profileId, ...bounds },
+  });
+
+export const hideJumpServerLunaWebview = (profileId: string | null = null) =>
+  invoke<void>("jumpserver_luna_webview_hide", {
+    request: { profileId },
+  });
+
+export const closeJumpServerLunaWebview = (profileId: string) =>
+  invoke<void>("jumpserver_luna_webview_close", {
+    request: { profileId },
+  });

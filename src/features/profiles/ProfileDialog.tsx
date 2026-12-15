@@ -19,7 +19,7 @@ import { Label } from "../../components/ui/label";
 import { SearchableCombobox } from "../../components/ui/searchable-combobox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../../components/ui/tabs";
-import { saveBaotaPanelPassword } from "../../lib/tauri/baota";
+import { saveBaotaPanelPassword, saveJumpServerWebPassword } from "../../lib/tauri/baota";
 import { credentialStatus, forgetPrivateKey, importPrivateKey } from "../../lib/tauri/ssh";
 import { useCatalogStore } from "../../stores/catalog-store";
 import { useSettingsStore } from "../../stores/settings-store";
@@ -42,6 +42,10 @@ const schema = z.object({
   bastionAccountId: z.string(),
   teleportClusterName: z.string(),
   teleportInsecure: z.boolean(),
+  jumpServerWebLuna: z.boolean(),
+  jumpServerWebUsername: z.string(),
+  jumpServerWebPassword: z.string(),
+  jumpServerClearPassword: z.boolean(),
   baotaPanelUrl: z.string(),
   baotaPanelUsername: z.string(),
   baotaPanelPassword: z.string(),
@@ -119,18 +123,31 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
   const teleportCliPathGlobal = useSettingsStore((state) => state.teleportCliPath);
   const [failure, setFailure] = useState(false);
   const [hasSavedBaotaPassword, setHasSavedBaotaPassword] = useState(false);
+  const [hasSavedJumpServerPassword, setHasSavedJumpServerPassword] = useState(false);
   const [keyLabel, setKeyLabel] = useState(profile?.keySource?.type === "vault" ? t("profile.vaultKeyStored") : "");
   const [importing, setImporting] = useState(false);
   const importedKeyId = useRef<string | null>(null);
   const committed = useRef(false);
   useEffect(() => {
-    if (!profile || profile.connectionRoute.type !== "baotaPanel") return;
+    if (!profile) return;
     let active = true;
-    void credentialStatus(profile.id, "baota-panel-password")
-      .then((status) => {
-        if (active) setHasSavedBaotaPassword(status.hasCredential);
-      })
-      .catch(() => undefined);
+    if (profile.connectionRoute.type === "baotaPanel") {
+      void credentialStatus(profile.id, "baota-panel-password")
+        .then((status) => {
+          if (active) setHasSavedBaotaPassword(status.hasCredential);
+        })
+        .catch(() => undefined);
+    } else if (
+      profile.connectionRoute.type === "bastion" &&
+      profile.connectionRoute.provider === "jumpserver" &&
+      profile.connectionRoute.webLuna
+    ) {
+      void credentialStatus(profile.id, "jumpserver-web-password")
+        .then((status) => {
+          if (active) setHasSavedJumpServerPassword(status.hasCredential);
+        })
+        .catch(() => undefined);
+    }
     return () => {
       active = false;
     };
@@ -159,6 +176,10 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
       bastionAccountId: profile?.connectionRoute.type === "bastion" ? (profile.connectionRoute.accountId ?? "") : "",
       teleportClusterName: profile?.connectionRoute.type === "bastion" ? (profile.connectionRoute.clusterName ?? "") : "",
       teleportInsecure: profile?.connectionRoute.type === "bastion" ? Boolean(profile.connectionRoute.insecure) : false,
+      jumpServerWebLuna: profile?.connectionRoute.type === "bastion" ? Boolean(profile.connectionRoute.webLuna) : false,
+      jumpServerWebUsername: profile?.connectionRoute.type === "bastion" ? (profile.connectionRoute.webUsername ?? "") : "",
+      jumpServerWebPassword: "",
+      jumpServerClearPassword: false,
       baotaPanelUrl: profile?.connectionRoute.type === "baotaPanel" ? profile.connectionRoute.panelUrl : "",
       baotaPanelUsername: profile?.connectionRoute.type === "baotaPanel" ? (profile.connectionRoute.panelUsername ?? "") : "",
       baotaPanelPassword: "",
@@ -173,6 +194,7 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
   const routeType = watch("routeType");
   const bastionProvider = watch("bastionProvider");
   const isJumpServer = routeType === "bastion" && bastionProvider === "jumpserver";
+  const isJumpServerLuna = isJumpServer && watch("jumpServerWebLuna");
   const isBoundary = routeType === "bastion" && bastionProvider === "boundary";
   const isTeleport = routeType === "bastion" && bastionProvider === "teleport";
   const needsHelperCli = routeType === "bastion" && (bastionProvider === "teleport" || bastionProvider === "boundary");
@@ -275,6 +297,10 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
               ? values.teleportClusterName.trim() || undefined
               : undefined,
             insecure: values.bastionProvider === "teleport" ? values.teleportInsecure : undefined,
+            webLuna: values.bastionProvider === "jumpserver" && values.jumpServerWebLuna ? true : undefined,
+            webUsername: values.bastionProvider === "jumpserver" && values.jumpServerWebLuna
+              ? values.jumpServerWebUsername.trim() || undefined
+              : undefined,
           }
         : values.routeType === "baotaPanel"
           ? {
@@ -356,6 +382,13 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
           await saveBaotaPanelPassword(saved.id, null).catch(() => undefined);
         } else if (values.baotaPanelPassword.length > 0) {
           await saveBaotaPanelPassword(saved.id, values.baotaPanelPassword).catch(() => undefined);
+        }
+      }
+      if (values.routeType === "bastion" && values.bastionProvider === "jumpserver" && values.jumpServerWebLuna) {
+        if (values.jumpServerClearPassword) {
+          await saveJumpServerWebPassword(saved.id, null).catch(() => undefined);
+        } else if (values.jumpServerWebPassword.length > 0) {
+          await saveJumpServerWebPassword(saved.id, values.jumpServerWebPassword).catch(() => undefined);
         }
       }
       committed.current = true;
@@ -563,6 +596,21 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
 
                     {isJumpServer && (
                       <>
+                        <FormField id="profile-jumpserver-mode" label={t("bastion.jumpServerMode")}>
+                          <Controller control={control} name="jumpServerWebLuna" render={({ field }) => (
+                            <Select
+                              value={field.value ? "luna" : "koko"}
+                              disabled={busy}
+                              onValueChange={(value) => field.onChange(value === "luna")}
+                            >
+                              <SelectTrigger id="profile-jumpserver-mode"><SelectValue /></SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="koko">{t("bastion.jumpServerModeKoko")}</SelectItem>
+                                <SelectItem value="luna">{t("bastion.jumpServerModeLuna")}</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          )} />
+                        </FormField>
                         <FormField
                           id="profile-bastion-api"
                           label={t("bastion.apiBaseUrl")}
@@ -570,17 +618,63 @@ export function ProfileDialog({ profile, initialGroupId = null, onClose }: { pro
                         >
                           <Input id="profile-bastion-api" autoCapitalize="none" spellCheck={false} disabled={busy} placeholder="https://jms.example.com" {...register("bastionApiBaseUrl")} />
                         </FormField>
-                        <FormField id="profile-bastion-org" label={t("bastion.orgId")} hint={t("bastion.orgIdHint")}>
-                          <Input id="profile-bastion-org" autoCapitalize="none" spellCheck={false} disabled={busy} placeholder={t("bastion.optionalPlaceholder")} {...register("bastionOrgId")} />
-                        </FormField>
-                        <div className="grid gap-4 sm:grid-cols-2">
-                          <FormField id="profile-bastion-asset" label={t("bastion.assetId")} hint={t("bastion.assetIdHint")}>
-                            <Input id="profile-bastion-asset" autoCapitalize="none" spellCheck={false} disabled={busy} placeholder={t("bastion.optionalPlaceholder")} {...register("bastionAssetId")} />
-                          </FormField>
-                          <FormField id="profile-bastion-account" label={t("bastion.accountId")} hint={t("bastion.accountIdHint")}>
-                            <Input id="profile-bastion-account" autoCapitalize="none" spellCheck={false} disabled={busy} placeholder={t("bastion.optionalPlaceholder")} {...register("bastionAccountId")} />
-                          </FormField>
-                        </div>
+                        {isJumpServerLuna ? (
+                          <>
+                            <div className="grid gap-4 sm:grid-cols-2">
+                              <FormField
+                                id="profile-jms-web-username"
+                                label={t("bastion.jumpServerWebUsername")}
+                                hint={t("bastion.jumpServerWebUsernameHint")}
+                              >
+                                <Input
+                                  id="profile-jms-web-username"
+                                  autoCapitalize="none"
+                                  autoCorrect="off"
+                                  spellCheck={false}
+                                  autoComplete="off"
+                                  disabled={busy}
+                                  placeholder={t("bastion.optionalPlaceholder")}
+                                  {...register("jumpServerWebUsername")}
+                                />
+                              </FormField>
+                              <FormField
+                                id="profile-jms-web-password"
+                                label={t("bastion.jumpServerWebPassword")}
+                                hint={t(hasSavedJumpServerPassword ? "bastion.jumpServerWebPasswordSavedHint" : "bastion.jumpServerWebPasswordHint")}
+                              >
+                                <Input
+                                  id="profile-jms-web-password"
+                                  type="password"
+                                  autoComplete="new-password"
+                                  disabled={busy}
+                                  placeholder={hasSavedJumpServerPassword ? "••••••••" : t("bastion.optionalPlaceholder")}
+                                  {...register("jumpServerWebPassword")}
+                                />
+                              </FormField>
+                            </div>
+                            {hasSavedJumpServerPassword && (
+                              <label className="flex items-center gap-2 text-xs text-[hsl(var(--muted))]">
+                                <input type="checkbox" disabled={busy} {...register("jumpServerClearPassword")} />
+                                <span>{t("bastion.jumpServerClearSavedPassword")}</span>
+                              </label>
+                            )}
+                            <p className="text-xs leading-relaxed text-[hsl(var(--muted))]">{t("bastion.jumpServerLunaNotice")}</p>
+                          </>
+                        ) : (
+                          <>
+                            <FormField id="profile-bastion-org" label={t("bastion.orgId")} hint={t("bastion.orgIdHint")}>
+                              <Input id="profile-bastion-org" autoCapitalize="none" spellCheck={false} disabled={busy} placeholder={t("bastion.optionalPlaceholder")} {...register("bastionOrgId")} />
+                            </FormField>
+                            <div className="grid gap-4 sm:grid-cols-2">
+                              <FormField id="profile-bastion-asset" label={t("bastion.assetId")} hint={t("bastion.assetIdHint")}>
+                                <Input id="profile-bastion-asset" autoCapitalize="none" spellCheck={false} disabled={busy} placeholder={t("bastion.optionalPlaceholder")} {...register("bastionAssetId")} />
+                              </FormField>
+                              <FormField id="profile-bastion-account" label={t("bastion.accountId")} hint={t("bastion.accountIdHint")}>
+                                <Input id="profile-bastion-account" autoCapitalize="none" spellCheck={false} disabled={busy} placeholder={t("bastion.optionalPlaceholder")} {...register("bastionAccountId")} />
+                              </FormField>
+                            </div>
+                          </>
+                        )}
                       </>
                     )}
 

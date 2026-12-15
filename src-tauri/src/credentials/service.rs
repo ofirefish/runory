@@ -328,6 +328,8 @@ impl CredentialService {
                 .await?;
             self.forget(profile_id, CredentialKind::BaotaPanelPassword)
                 .await?;
+            self.forget(profile_id, CredentialKind::JumpServerWebPassword)
+                .await?;
         }
         Ok(())
     }

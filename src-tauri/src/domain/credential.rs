@@ -24,6 +24,8 @@ pub enum CredentialKind {
     BastionTargetPassword,
     /// Optional Baota panel login password used only for same-origin form autofill.
     BaotaPanelPassword,
+    /// Optional JumpServer web login password used only for same-origin Luna autofill.
+    JumpServerWebPassword,
 }
 
 #[derive(Deserialize)]

@@ -19,6 +19,10 @@ export type ConnectionRoute =
       clusterName?: string;
       /** Teleport: allow insecure TLS (dev only). */
       insecure?: boolean;
+      /** JumpServer: open embedded Web Terminal (Luna) directly inside the workspace. */
+      webLuna?: boolean;
+      /** Optional JumpServer web login username for same-origin autofill. */
+      webUsername?: string;
     }
   | {
       type: "baotaPanel";

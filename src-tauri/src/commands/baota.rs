@@ -4,10 +4,11 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::baota::{
-    close_panel_webview, hide_panel_webviews, parse_baota_panel_url, probe_tls_certificate,
-    show_panel_webview, BaotaAuthManager, BaotaAutofillCredentials, BaotaSessionManager,
-    BaotaTlsStatus, CancelBaotaAuthRequest, ConnectBaotaRequest, PrepareBaotaRequest,
-    PrepareBaotaResponse, TrustBaotaTlsRequest,
+    build_jumpserver_luna_url, close_jumpserver_luna_webview, close_panel_webview,
+    hide_jumpserver_luna_webviews, hide_panel_webviews, parse_baota_panel_url,
+    probe_tls_certificate, show_jumpserver_luna_webview, show_panel_webview, BaotaAuthManager,
+    BaotaAutofillCredentials, BaotaSessionManager, BaotaTlsStatus, CancelBaotaAuthRequest,
+    ConnectBaotaRequest, PrepareBaotaRequest, PrepareBaotaResponse, TrustBaotaTlsRequest,
 };
 use crate::cloud::{CloudPolicyAction, CloudPolicyService};
 use crate::credentials::CredentialService;
@@ -295,5 +296,121 @@ pub async fn baota_panel_webview_close(
     request: CloseBaotaPanelWebviewRequest,
 ) -> AppResult<()> {
     close_panel_webview(&app, request.profile_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_jumpserver_web_password(
+    request: SaveBaotaPanelPasswordRequest,
+    credentials: State<'_, CredentialService>,
+) -> AppResult<()> {
+    match request.password.filter(|value| !value.is_empty()) {
+        Some(secret) => {
+            credentials
+                .remember(
+                    request.profile_id,
+                    CredentialKind::JumpServerWebPassword,
+                    Zeroizing::new(secret),
+                )
+                .await
+        }
+        None => {
+            credentials
+                .forget(request.profile_id, CredentialKind::JumpServerWebPassword)
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn jumpserver_luna_webview_show(
+    app: AppHandle,
+    request: ShowBaotaPanelWebviewRequest,
+    profiles: State<'_, ProfileService>,
+    credentials: State<'_, CredentialService>,
+    policies: State<'_, CloudPolicyService>,
+) -> AppResult<()> {
+    policies
+        .authorize(request.profile_id, CloudPolicyAction::Connect)
+        .await?;
+    let profile = profiles.get(request.profile_id).await?;
+    let ConnectionRoute::Bastion {
+        provider,
+        api_base_url,
+        web_luna,
+        web_username,
+        ..
+    } = profile.connection_route
+    else {
+        return Err(AppError::InvalidProfile);
+    };
+    if provider != "jumpserver" || !web_luna {
+        return Err(AppError::InvalidProfile);
+    }
+    let base_url = api_base_url.as_deref().ok_or(AppError::InvalidProfile)?;
+    let (luna_url, expected_origin) = build_jumpserver_luna_url(base_url)?;
+
+    let saved_password = credentials
+        .resolve_for_profile(
+            request.profile_id,
+            CredentialKind::JumpServerWebPassword,
+            CredentialInput::Stored,
+            true,
+        )
+        .await
+        .ok()
+        .map(|resolved| resolved.secret);
+
+    let autofill = if web_username
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || saved_password.is_some()
+    {
+        Some(BaotaAutofillCredentials {
+            username: web_username,
+            password: saved_password,
+        })
+    } else {
+        None
+    };
+
+    show_jumpserver_luna_webview(
+        &app,
+        request.profile_id,
+        &luna_url,
+        &expected_origin,
+        autofill,
+        request.x,
+        request.y,
+        request.width,
+        request.height,
+    )?;
+
+    if let Err(error) = profiles.mark_connected(request.profile_id, None).await {
+        tracing::warn!(
+            profile_id = %request.profile_id,
+            error_code = error.code(),
+            "failed to update last connected time for JumpServer Luna profile"
+        );
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn jumpserver_luna_webview_hide(
+    app: AppHandle,
+    request: HideBaotaPanelWebviewRequest,
+) -> AppResult<()> {
+    hide_jumpserver_luna_webviews(&app, request.profile_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn jumpserver_luna_webview_close(
+    app: AppHandle,
+    request: CloseBaotaPanelWebviewRequest,
+) -> AppResult<()> {
+    close_jumpserver_luna_webview(&app, request.profile_id);
     Ok(())
 }

@@ -4,7 +4,11 @@ mod session;
 mod tls;
 
 pub use auth::{BaotaAuthManager, BaotaAutofillCredentials};
-pub use panel_webview::{close_panel_webview, hide_panel_webviews, show_panel_webview};
+pub use panel_webview::{
+    build_jumpserver_luna_url, close_jumpserver_luna_webview, close_panel_webview,
+    hide_jumpserver_luna_webviews, hide_panel_webviews, show_jumpserver_luna_webview,
+    show_panel_webview,
+};
 pub use session::BaotaSessionManager;
 pub use tls::{probe_tls_certificate, BaotaTlsStatus};
 
