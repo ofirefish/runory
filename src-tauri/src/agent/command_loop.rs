@@ -13,22 +13,49 @@ const MIN_TOKEN_LEN: usize = 3;
 const HIGH_OVERLAP: f32 = 0.82;
 const SUBSTRING_RATIO: f32 = 0.88;
 
-/// True when `candidate` is the same investigation as a prior attempt.
+/// True when `candidate` is the same investigation as a prior attempt,
+/// including compound commands whose substantive sub-commands were all (or
+/// >= 80%) already executed in earlier turns.
 pub fn is_redundant_command(candidate: &str, prior_commands: &[String]) -> bool {
     let normalized = normalize_command(candidate);
     if normalized.is_empty() {
         return false;
     }
-    prior_commands.iter().any(|prior| {
+    if prior_commands.iter().any(|prior| {
         let other = normalize_command(prior);
         !other.is_empty() && commands_overlap(&normalized, &other)
-    })
+    }) {
+        return true;
+    }
+
+    // Compound sub-command coverage check: catches re-ordered or re-bundled
+    // combinations like `cmdA; echo ===; cmdB` when both `cmdA` and `cmdB`
+    // already ran in separate earlier turns.
+    let candidate_subs = extract_substantive_subcommands(candidate);
+    if candidate_subs.len() < 2 {
+        return false;
+    }
+    let prior_subs: Vec<String> = prior_commands
+        .iter()
+        .flat_map(|cmd| extract_substantive_subcommands(cmd))
+        .collect();
+    if prior_subs.is_empty() {
+        return false;
+    }
+    let covered = candidate_subs
+        .iter()
+        .filter(|sub| prior_subs.iter().any(|prior| commands_overlap(sub, prior)))
+        .count();
+    (covered as f32 / candidate_subs.len() as f32) >= 0.80
 }
 
 /// Collect previously attempted commands from the current read-only phase.
-/// Resets after any user reply (new turn) or mutating command so post-remediation
-/// verification (e.g. `nginx -t` after patching config, or `df -h` after cleanup)
-/// is never falsely blocked as a loop.
+/// Resets ONLY after a user reply (new turn) or a confirmed successful
+/// mutating command (`CommandMutability::Mutating && observation.success`) so:
+/// - post-remediation verification (e.g. `nginx -t` after patching config) is
+///   never falsely blocked as a loop, AND
+/// - unclassified read tools (`mysql -e "SHOW ..."`, `redis-cli INFO`, custom
+///   CLIs) do NOT wipe loop-detection history.
 pub fn prior_commands_from_observations(observations: &[Observation]) -> Vec<String> {
     let mut commands = Vec::new();
     for observation in observations {
@@ -36,9 +63,14 @@ pub fn prior_commands_from_observations(observations: &[Observation]) -> Vec<Str
             commands.clear();
             continue;
         }
+        if observation.error_code.as_deref() == Some(COMMAND_LOOP_DETECTED) {
+            continue;
+        }
         if let Some(cmd) = extract_attempted_command(observation) {
             let class = super::shell_ast::classify_shell_command(&cmd);
-            if class.tier >= super::shell_ast::ShellRiskTier::L2ControlledWrite {
+            if observation.success
+                && class.mutability == super::decision::CommandMutability::Mutating
+            {
                 commands.clear();
                 continue;
             }
@@ -179,6 +211,110 @@ fn skip_quoted(value: &str, quote: char) -> &str {
 
 fn collapse_whitespace(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Split a shell command into top-level sub-commands on `;`, `&&`, `||`
+/// (respecting single/double quotes and backslash escapes), normalize each
+/// piece, and drop decorative `echo` separator banners.
+fn extract_substantive_subcommands(command: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let bytes = command.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < len {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            if let Some(ch) = command[i..].chars().next() {
+                current.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < len {
+                current.push('\\');
+                if let Some(ch) = command[i + 1..].chars().next() {
+                    current.push(ch);
+                    i += 1 + ch.len_utf8();
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            if let Some(ch) = command[i..].chars().next() {
+                current.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        if b == b'\'' {
+            in_single = true;
+            current.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            current.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < len {
+            current.push('\\');
+            if let Some(ch) = command[i + 1..].chars().next() {
+                current.push(ch);
+                i += 1 + ch.len_utf8();
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b';' {
+            parts.push(std::mem::take(&mut current));
+            i += 1;
+            continue;
+        }
+        if i + 1 < len && ((b == b'&' && bytes[i + 1] == b'&') || (b == b'|' && bytes[i + 1] == b'|'))
+        {
+            parts.push(std::mem::take(&mut current));
+            i += 2;
+            continue;
+        }
+        if let Some(ch) = command[i..].chars().next() {
+            current.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !current.trim().is_empty() {
+        parts.push(current);
+    }
+
+    parts
+        .into_iter()
+        .map(|part| normalize_command(&part))
+        .filter(|norm| !norm.is_empty() && !is_decorative_echo(norm))
+        .collect()
+}
+
+fn is_decorative_echo(normalized: &str) -> bool {
+    normalized == "echo" || normalized.starts_with("echo ")
 }
 
 fn commands_overlap(left: &str, right: &str) -> bool {
@@ -367,5 +503,40 @@ mod tests {
     fn numeric_tokens_distinguish_different_boot_indices_and_ports() {
         let prior = vec!["ss -tulpn | grep 8080".into()];
         assert!(!is_redundant_command("ss -tulpn | grep 9090", &prior));
+    }
+
+    #[test]
+    fn unknown_read_queries_do_not_wipe_prior_command_history() {
+        let observations = vec![
+            observation(
+                "Command: docker exec carwin sh -c 'cat /var/www/carwin/carwin/wsgi.ini'\nExit code: 0\nstdout:\n[uwsgi]\nstderr:\n",
+            ),
+            observation(
+                "Command: docker exec mysql-db sh -c 'mysql -uroot -e \"SHOW GLOBAL VARIABLES\"'\nExit code: 0\nstdout:\nmax_connections 151\nstderr:\n",
+            ),
+        ];
+        let prior = prior_commands_from_observations(&observations);
+        assert_eq!(prior.len(), 2);
+        assert!(is_redundant_command(
+            "docker exec carwin sh -c 'cat /var/www/carwin/carwin/wsgi.ini'",
+            &prior
+        ));
+    }
+
+    #[test]
+    fn compound_recombinations_of_already_executed_subcommands_are_redundant() {
+        let prior = vec![
+            "docker exec carwin sh -c 'cat /sys/fs/cgroup/memory.events'".into(),
+            "docker exec mysql-db sh -c 'cat /sys/fs/cgroup/memory.events'".into(),
+            "free -m".into(),
+        ];
+        assert!(is_redundant_command(
+            "docker exec carwin sh -c 'cat /sys/fs/cgroup/memory.events'; echo ===; docker exec mysql-db sh -c 'cat /sys/fs/cgroup/memory.events'; echo ===; free -m",
+            &prior
+        ));
+        assert!(!is_redundant_command(
+            "free -m; ss -tulpn | grep 9020",
+            &prior
+        ));
     }
 }

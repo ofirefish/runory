@@ -72,6 +72,11 @@ const OBSERVATION_CONTEXT_TTL_MS: u64 = 30_000;
 const GENERIC_TOOL_FAILURE_CODE: &str = "TOOL_FAILED";
 const COMMAND_EVENT_PREVIEW_CHARS: usize = 8 * 1024;
 const MAX_REASONER_RECOVERIES: u32 = 2;
+/// After this many consecutive `COMMAND_LOOP_DETECTED` rejections, the
+/// controller forces a wrap-up turn (`wrap_up_required = true`); if the model
+/// still proposes another redundant command, the run parks for user steering.
+const MAX_CONSECUTIVE_LOOP_REJECTIONS: u32 = 2;
+const MAX_ASSISTANT_ANALYSES: usize = 40;
 /// Hard per-round wall-clock ceiling for `reasoner.decide()` so a stalled
 /// upstream model stream or proxy can never leave the UI stuck in "Analyzing...".
 const MAX_REASONER_ROUND_TIMEOUT_MS: u64 = 95_000;
@@ -222,6 +227,10 @@ pub struct AgentController<R: Reasoner, D: ToolDispatcher> {
     pending_command_verification: bool,
     verification_reminder_sent: bool,
     pending_command_analysis: Option<Uuid>,
+    /// Model-authored per-command analyses for assistant/user turn continuity.
+    assistant_analyses: Vec<(Option<Uuid>, String)>,
+    /// Consecutive `COMMAND_LOOP_DETECTED` rejections since the last executed command.
+    consecutive_loop_rejections: u32,
     /// Bounded recoveries for flaky model JSON / empty replies before failing.
     consecutive_reasoner_recoveries: u32,
     /// Active execution time accumulated across drive segments, excluding human wait.
@@ -278,6 +287,8 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             pending_command_verification: false,
             verification_reminder_sent: false,
             pending_command_analysis: None,
+            assistant_analyses: Vec::new(),
+            consecutive_loop_rejections: 0,
             consecutive_reasoner_recoveries: 0,
             active_elapsed_ms: 0,
             segment_started_at: None,
@@ -339,6 +350,8 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
             pending_command_verification: false,
             verification_reminder_sent: false,
             pending_command_analysis: None,
+            assistant_analyses: Vec::new(),
+            consecutive_loop_rejections: 0,
             consecutive_reasoner_recoveries: 0,
             active_elapsed_ms: elapsed_ms,
             segment_started_at: None,
@@ -507,6 +520,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         self.active_elapsed_ms = 0;
         self.segment_started_at = None;
         self.consecutive_reasoner_recoveries = 0;
+        self.consecutive_loop_rejections = 0;
         self.pending_command_analysis = None;
         self.observations.push(Observation {
             tool_call_id: None,
@@ -554,6 +568,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         self.tool_calls_used = 0;
         self.active_elapsed_ms = 0;
         self.segment_started_at = None;
+        self.consecutive_loop_rejections = 0;
         self.pending_command_analysis = None;
         for target in &self.target_ids {
             self.working_facts.invalidate_target(*target);
@@ -594,6 +609,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         })?;
         self.emit(AgentEvent::UserInputReceived)?;
         self.verification_reminder_sent = false;
+        self.consecutive_loop_rejections = 0;
         self.user_replies.push(content.clone());
         self.observations.push(Observation {
             tool_call_id: None,
@@ -718,7 +734,9 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
 
         let prior_commands = prior_commands_from_observations(&self.observations);
         if is_redundant_command(&command.command, &prior_commands) {
-            let repeats = redundant_prior_count(&command.command, &prior_commands);
+            self.consecutive_loop_rejections = self.consecutive_loop_rejections.saturating_add(1);
+            let repeats = redundant_prior_count(&command.command, &prior_commands)
+                .max(self.consecutive_loop_rejections as usize);
             let summary = format!("Repeated command rejected ({COMMAND_LOOP_DETECTED})");
             let detail = format!(
                 "Command: {}\n{}",
@@ -743,12 +761,24 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                 "loop",
                 AgentRunStateV2::Reasoning,
             );
+            if self.consecutive_loop_rejections > MAX_CONSECUTIVE_LOOP_REJECTIONS {
+                let question = "The agent repeated previously executed commands and evidence has plateaued. Reply with a new direction or ask it to summarize the collected findings.".to_string();
+                self.emit(AgentEvent::UserInputRequired {
+                    question: question.clone(),
+                })?;
+                self.transition(AgentRunStateV2::AwaitingUser)?;
+                self.save_checkpoint(Some(PendingInterruptRef::UserInput {
+                    question: question.clone(),
+                }))?;
+                return Ok(Some(RunOutcome::AwaitingUser { question }));
+            }
             return Ok(None);
         }
 
         let (policy_version, policy_hash) = match self.gate.authorize_command(&command).await {
             CommandAuthorization::AutoAllow { .. } => {
                 // Agent V3 autonomous-read path: AST-proven pure read authorized by Policy.
+                self.consecutive_loop_rejections = 0;
                 self.transition(AgentRunStateV2::Acting)?;
                 self.emit(AgentEvent::CommandStarted {
                     command_id: command.command_id,
@@ -863,6 +893,7 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
         approval.decide(ApprovalRequestState::Granted);
         self.approvals.save(approval)?;
         self.pending_calls.remove_command(command.command_id)?;
+        self.consecutive_loop_rejections = 0;
         self.emit(AgentEvent::ApprovalGranted { approval_id })?;
         self.transition(AgentRunStateV2::Acting)?;
         self.emit(AgentEvent::CommandStarted {
@@ -947,14 +978,19 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
     ) -> Result<(), AgentControllerError> {
         match command.mutability {
             CommandMutability::Mutating => {
+                // Only reset `verification_reminder_sent` when entering a fresh
+                // verification window; another mutating command while already
+                // pending verification must not reset the loop guard.
+                if !self.pending_command_verification {
+                    self.verification_reminder_sent = false;
+                }
                 self.pending_command_verification = true;
-                self.verification_reminder_sent = false;
             }
             CommandMutability::Unknown => {
-                // Keep `verification_reminder_sent` intact so running another
-                // unclassified command after a verification reminder cannot
-                // reset the loop guard.
-                self.pending_command_verification = true;
+                // Unknown commands already require explicit Fail-Closed L2
+                // approval, but are frequently read-only queries (`mysql -e`,
+                // `redis-cli INFO`, custom CLIs). Do not trap diagnostic runs
+                // in a post-remediation verification gate.
             }
             CommandMutability::ReadIntent if outcome.success => {
                 self.pending_command_verification = false;
@@ -1067,6 +1103,9 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                 let now = now_epoch_ms();
                 let context = self.build_context(now);
                 let tokens = context.estimated_tokens;
+                let wrap_up_required = !self.pending_command_verification
+                    && (self.tool_calls_used >= self.budget.max_tool_calls
+                        || self.consecutive_loop_rejections >= MAX_CONSECUTIVE_LOOP_REJECTIONS);
                 let input = ReasonerInput {
                     run_id: self.run.id(),
                     session_id: self.session_id,
@@ -1084,6 +1123,8 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                         time_budget_ms: self.budget.time_budget_ms,
                     },
                     verification_required: self.pending_command_verification,
+                    wrap_up_required,
+                    assistant_analyses: &self.assistant_analyses,
                     context: &context,
                 };
                 let remaining_budget_ms = self
@@ -1281,6 +1322,11 @@ impl<R: Reasoner, D: ToolDispatcher> AgentController<R, D> {
                 .unwrap_or("Continuing the investigation based on the command result."),
             ValidatedDecision::ProposeChangeSet(proposal) => &proposal.summary,
         };
+        if self.assistant_analyses.len() >= MAX_ASSISTANT_ANALYSES {
+            self.assistant_analyses.remove(0);
+        }
+        self.assistant_analyses
+            .push((Some(command_id), summary.to_owned()));
         self.emit(AgentEvent::CommandAnalysisUpdated {
             command_id,
             summary: summary.to_owned(),

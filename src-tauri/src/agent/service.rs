@@ -1351,25 +1351,20 @@ fn extract_command_verification_state(events: &[AgentEventEnvelope]) -> (bool, b
                         reminder_sent = false;
                     }
                     Some("mutating") => {
-                        required = true;
-                        reminder_sent = false;
-                    }
-                    Some("unknown") => {
+                        if !required {
+                            reminder_sent = false;
+                        }
                         required = true;
                     }
                     _ => {}
                 }
             }
             AgentEvent::CommandFailed { command_id, .. } => {
-                match mutability_by_command.get(command_id).map(String::as_str) {
-                    Some("mutating") => {
-                        required = true;
+                if let Some("mutating") = mutability_by_command.get(command_id).map(String::as_str) {
+                    if !required {
                         reminder_sent = false;
                     }
-                    Some("unknown") => {
-                        required = true;
-                    }
-                    _ => {}
+                    required = true;
                 }
             }
             AgentEvent::ObservationAdded { summary }

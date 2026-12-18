@@ -81,8 +81,23 @@ struct SimpleCommand {
     has_parse_error: bool,
 }
 
+const MAX_AST_RECURSION_DEPTH: u8 = 3;
+
 /// Deterministically classifies a shell command using lexical/AST parsing.
 pub fn classify_shell_command(command: &str) -> ShellClassification {
+    classify_shell_command_depth(command, 0)
+}
+
+fn classify_shell_command_depth(command: &str, depth: u8) -> ShellClassification {
+    if depth >= MAX_AST_RECURSION_DEPTH {
+        return ShellClassification {
+            tier: ShellRiskTier::L2ControlledWrite,
+            mutability: CommandMutability::Unknown,
+            uses_sudo: false,
+            reason: "nested_wrapper_depth_exceeded",
+        };
+    }
+
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return ShellClassification {
@@ -118,9 +133,10 @@ pub fn classify_shell_command(command: &str) -> ShellClassification {
     let mut overall_mutability = CommandMutability::ReadIntent;
     let mut uses_sudo = false;
     let mut top_reason = "provably_read_only";
+    let mut open_for_loops: usize = 0;
 
     for segment in &segments {
-        let seg_class = classify_segment(segment);
+        let seg_class = classify_segment_in_loop_context(segment, depth, &mut open_for_loops);
         uses_sudo |= seg_class.uses_sudo;
         if seg_class.tier > highest_tier {
             highest_tier = seg_class.tier;
@@ -129,12 +145,89 @@ pub fn classify_shell_command(command: &str) -> ShellClassification {
         overall_mutability = merge_mutability(overall_mutability, seg_class.mutability);
     }
 
+    if open_for_loops != 0 && highest_tier < ShellRiskTier::L2ControlledWrite {
+        highest_tier = ShellRiskTier::L2ControlledWrite;
+        overall_mutability = merge_mutability(overall_mutability, CommandMutability::Unknown);
+        top_reason = "unbalanced_for_loop";
+    }
+
     ShellClassification {
         tier: highest_tier,
         mutability: overall_mutability,
         uses_sudo,
         reason: top_reason,
     }
+}
+
+/// Handles simple static `for <var> in <items...>; do <body...>; done` loops
+/// without relaxing any Fail-Closed checks on the loop body itself.
+fn classify_segment_in_loop_context(
+    segment: &SimpleCommand,
+    depth: u8,
+    open_for_loops: &mut usize,
+) -> ShellClassification {
+    let has_hazards = segment.has_parse_error
+        || segment.has_cmd_subst
+        || segment.has_subshell
+        || segment.has_background
+        || segment
+            .write_targets
+            .iter()
+            .any(|t| t.trim() != "/dev/null");
+
+    if !has_hazards {
+        // `for <ident> in <item1> [<item2> ...]`
+        if segment.argv.len() >= 4
+            && segment.argv[0] == "for"
+            && is_shell_identifier(&segment.argv[1])
+            && segment.argv[2] == "in"
+        {
+            *open_for_loops += 1;
+            return ShellClassification {
+                tier: ShellRiskTier::L0SafeRead,
+                mutability: CommandMutability::ReadIntent,
+                uses_sudo: false,
+                reason: "static_for_loop_header",
+            };
+        }
+
+        // `done` closing an open `for` loop.
+        if *open_for_loops > 0 && segment.argv.len() == 1 && segment.argv[0] == "done" {
+            *open_for_loops -= 1;
+            return ShellClassification {
+                tier: ShellRiskTier::L0SafeRead,
+                mutability: CommandMutability::ReadIntent,
+                uses_sudo: false,
+                reason: "static_for_loop_end",
+            };
+        }
+    }
+
+    // `do <command...>` inside an open `for` loop: strip `do` and classify body normally.
+    if *open_for_loops > 0 && segment.argv.first().is_some_and(|w| w == "do") {
+        if segment.argv.len() == 1 && !has_hazards {
+            return ShellClassification {
+                tier: ShellRiskTier::L0SafeRead,
+                mutability: CommandMutability::ReadIntent,
+                uses_sudo: false,
+                reason: "static_for_loop_do",
+            };
+        }
+        let mut inner = segment.clone();
+        inner.argv.remove(0);
+        return classify_segment(&inner, depth);
+    }
+
+    classify_segment(segment, depth)
+}
+
+fn is_shell_identifier(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 fn merge_mutability(a: CommandMutability, b: CommandMutability) -> CommandMutability {
@@ -453,7 +546,7 @@ fn parse_segments(tokens: &[Token], flags: LexFlags) -> Vec<SimpleCommand> {
     segments
 }
 
-fn classify_segment(segment: &SimpleCommand) -> ShellClassification {
+fn classify_segment(segment: &SimpleCommand, depth: u8) -> ShellClassification {
     // Check write redirections first (e.g. `> /proc/sysrq-trigger` or `> /etc/crontab`).
     let mut has_non_null_write = false;
     for target in &segment.write_targets {
@@ -532,6 +625,20 @@ fn classify_segment(segment: &SimpleCommand) -> ShellClassification {
         };
     }
 
+    // 2.5. Generic nested execution wrappers (`sh -c`, `docker/podman/nerdctl exec`,
+    // `docker compose exec`, `kubectl exec`) recursively apply the same Fail-Closed
+    // POSIX AST classifier to the inner command.
+    if let Some(nested) = classify_nested_exec_wrapper(&prog_lower, args, uses_sudo, depth) {
+        return nested;
+    }
+
+    // 2.6. Strict Fail-Closed read-only database / cache queries (`mysql -e`,
+    // `psql -c`, `redis-cli INFO/...`) qualify as L1SensitiveRead (ReadIntent)
+    // only when proven single-statement read-only with zero write keywords.
+    if let Some(db_read) = classify_read_only_db_or_cache_query(&prog_lower, args, uses_sudo) {
+        return db_read;
+    }
+
     // 3. Explicit known mutators -> L2 Mutating.
     if is_known_mutator(&prog_lower, args) {
         return ShellClassification {
@@ -567,6 +674,493 @@ fn classify_segment(segment: &SimpleCommand) -> ShellClassification {
         mutability: CommandMutability::ReadIntent,
         uses_sudo,
         reason: "provably_read_only",
+    }
+}
+
+/// Recursively classifies generic nested execution wrappers (`sh -c`,
+/// `docker/podman/nerdctl exec`, `docker compose exec`, `kubectl exec`)
+/// using the same Fail-Closed POSIX AST rules.
+fn classify_nested_exec_wrapper(
+    prog: &str,
+    args: &[String],
+    uses_sudo: bool,
+    depth: u8,
+) -> Option<ShellClassification> {
+    if matches!(prog, "sh" | "bash" | "dash" | "ash") {
+        let script = extract_shell_c_script(args)?;
+        let mut inner = classify_shell_command_depth(script, depth + 1);
+        inner.uses_sudo |= uses_sudo;
+        return Some(inner);
+    }
+
+    if matches!(prog, "docker" | "podman" | "nerdctl") {
+        let inner_argv = extract_container_exec_inner(args)?;
+        let mut inner = classify_argv_depth(inner_argv, depth + 1);
+        inner.uses_sudo |= uses_sudo;
+        if inner.tier == ShellRiskTier::L0SafeRead {
+            inner.tier = ShellRiskTier::L1SensitiveRead;
+            inner.reason = "container_read_only_exec";
+        }
+        return Some(inner);
+    }
+
+    if prog == "kubectl" {
+        let inner_argv = extract_kubectl_exec_inner(args)?;
+        let mut inner = classify_argv_depth(inner_argv, depth + 1);
+        inner.uses_sudo |= uses_sudo;
+        if inner.tier == ShellRiskTier::L0SafeRead {
+            inner.tier = ShellRiskTier::L1SensitiveRead;
+            inner.reason = "pod_read_only_exec";
+        }
+        return Some(inner);
+    }
+
+    None
+}
+
+fn classify_argv_depth(argv: &[String], depth: u8) -> ShellClassification {
+    if depth >= MAX_AST_RECURSION_DEPTH {
+        return ShellClassification {
+            tier: ShellRiskTier::L2ControlledWrite,
+            mutability: CommandMutability::Unknown,
+            uses_sudo: false,
+            reason: "nested_wrapper_depth_exceeded",
+        };
+    }
+    if argv.is_empty() {
+        return ShellClassification {
+            tier: ShellRiskTier::L2ControlledWrite,
+            mutability: CommandMutability::Unknown,
+            uses_sudo: false,
+            reason: "empty_nested_command",
+        };
+    }
+    let segment = SimpleCommand {
+        argv: argv.to_vec(),
+        ..SimpleCommand::default()
+    };
+    classify_segment(&segment, depth)
+}
+
+/// Extracts `<script>` from `sh [-e|-u] -c <script>`. Rejects interactive/login
+/// shells or trailing positional arguments that could smuggle execution.
+fn extract_shell_c_script(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-c" {
+            if i + 2 == args.len() {
+                return Some(args[i + 1].as_str());
+            }
+            return None;
+        }
+        if matches!(arg, "-e" | "-u" | "-eu" | "-ue") {
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// Extracts `<inner_argv...>` from `docker/podman/nerdctl [global flags] exec [flags] <target> <inner...>`
+/// or `docker compose [flags] exec [flags] <service> <inner...>`.
+fn extract_container_exec_inner(args: &[String]) -> Option<&[String]> {
+    let mut i = 0;
+    // Skip runtime global flags before subcommand.
+    while i < args.len() && args[i].starts_with('-') {
+        let flag = args[i].as_str();
+        if matches!(
+            flag,
+            "-H" | "--host" | "-c" | "--context" | "--config" | "-l" | "--log-level" | "-n" | "--namespace"
+        ) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if i >= args.len() {
+        return None;
+    }
+    if args[i] == "compose" {
+        i += 1;
+        while i < args.len() && args[i].starts_with('-') {
+            let flag = args[i].as_str();
+            if matches!(flag, "-f" | "--file" | "-p" | "--project-name" | "--env-file" | "--profile" | "--project-directory") {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if i >= args.len() {
+            return None;
+        }
+    }
+    if args[i] != "exec" {
+        return None;
+    }
+    i += 1;
+
+    // Parse `exec` flags; fail-closed on privileged or detached execution.
+    while i < args.len() && args[i].starts_with('-') {
+        let flag = args[i].as_str();
+        if flag == "--" {
+            i += 1;
+            break;
+        }
+        if flag == "--privileged" || flag == "-d" || flag == "--detach" {
+            return None;
+        }
+        if matches!(
+            flag,
+            "-e" | "--env" | "--env-file" | "-u" | "--user" | "-w" | "--workdir" | "--detach-keys" | "--index"
+        ) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    // Expect `<container-or-service>` followed by at least one command token.
+    if i + 1 >= args.len() {
+        return None;
+    }
+    let inner = &args[i + 1..];
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner)
+    }
+}
+
+/// Extracts `<inner_argv...>` from `kubectl [flags] exec [flags] <pod> [--] <inner...>`.
+fn extract_kubectl_exec_inner(args: &[String]) -> Option<&[String]> {
+    let mut i = 0;
+    let mut saw_exec = false;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !saw_exec {
+            if arg == "exec" {
+                saw_exec = true;
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') {
+                if is_kubectl_value_flag(arg) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            return None;
+        }
+
+        if arg == "--" {
+            return None;
+        }
+        if arg.starts_with('-') {
+            if is_kubectl_value_flag(arg) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        // Found `<pod>`; advance past optional `--`.
+        i += 1;
+        if i < args.len() && args[i] == "--" {
+            i += 1;
+        }
+        let inner = args.get(i..)?;
+        return if inner.is_empty() { None } else { Some(inner) };
+    }
+    None
+}
+
+fn is_kubectl_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-n" | "--namespace"
+            | "-c"
+            | "--container"
+            | "--context"
+            | "--kubeconfig"
+            | "--pod-running-timeout"
+            | "-s"
+            | "--server"
+            | "--token"
+            | "--user"
+            | "--cluster"
+            | "--as"
+            | "--as-group"
+            | "-f"
+            | "--filename"
+    )
+}
+
+/// Strict Fail-Closed read-only classifier for `mysql`/`mariadb`, `psql`, and `redis-cli`.
+/// Only single-statement, comment-free, write-keyword-free read queries qualify as
+/// `L1SensitiveRead` (`ReadIntent`); anything else falls through to Fail-Closed `L2`.
+fn classify_read_only_db_or_cache_query(
+    prog: &str,
+    args: &[String],
+    uses_sudo: bool,
+) -> Option<ShellClassification> {
+    match prog {
+        "mysql" | "mariadb" => {
+            let sql = extract_single_flag_value(args, &["-e", "--execute"], &["--execute="])?;
+            if is_provably_read_only_sql(sql) {
+                Some(ShellClassification {
+                    tier: ShellRiskTier::L1SensitiveRead,
+                    mutability: CommandMutability::ReadIntent,
+                    uses_sudo,
+                    reason: "db_read_only_query",
+                })
+            } else {
+                None
+            }
+        }
+        "psql" => {
+            if args.iter().any(|a| {
+                a == "-f" || a == "--file" || a.starts_with("--file=") || a == "-o" || a == "--output"
+            }) {
+                return None;
+            }
+            let sql = extract_single_flag_value(args, &["-c", "--command"], &["--command="])?;
+            if sql.trim_start().starts_with('\\') {
+                return None;
+            }
+            if is_provably_read_only_sql(sql) {
+                Some(ShellClassification {
+                    tier: ShellRiskTier::L1SensitiveRead,
+                    mutability: CommandMutability::ReadIntent,
+                    uses_sudo,
+                    reason: "db_read_only_query",
+                })
+            } else {
+                None
+            }
+        }
+        "redis-cli" => {
+            if is_read_only_redis_cli(args) {
+                Some(ShellClassification {
+                    tier: ShellRiskTier::L1SensitiveRead,
+                    mutability: CommandMutability::ReadIntent,
+                    uses_sudo,
+                    reason: "redis_read_only_query",
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extracts the SQL argument when a single `-e`/`-c` execution flag is present.
+/// Returns `None` if zero or multiple execute flags are given.
+fn extract_single_flag_value<'a>(
+    args: &'a [String],
+    exact_flags: &[&str],
+    prefix_flags: &[&str],
+) -> Option<&'a str> {
+    let mut found: Option<&'a str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if exact_flags.contains(&arg) {
+            if found.is_some() || i + 1 >= args.len() {
+                return None;
+            }
+            found = Some(args[i + 1].as_str());
+            i += 2;
+            continue;
+        }
+        if let Some(prefix) = prefix_flags.iter().find(|p| arg.starts_with(**p)) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(&arg[prefix.len()..]);
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Strictly validates that `sql` is a single read-only query (`SHOW`, `SELECT`,
+/// `EXPLAIN`, `DESCRIBE`, `DESC`) with no statement chaining, no SQL comments,
+/// no file/locking clauses, and no write/DDL/admin keywords anywhere.
+fn is_provably_read_only_sql(sql: &str) -> bool {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Strip at most one trailing semicolon; any remaining `;` means multi-statement.
+    let body = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+    if body.is_empty() || body.contains(';') {
+        return false;
+    }
+    // Reject SQL comments and shell/client escapes.
+    if body.contains("--")
+        || body.contains("/*")
+        || body.contains("*/")
+        || body.contains('#')
+        || body.contains("\\!")
+    {
+        return false;
+    }
+
+    let upper = body.to_ascii_uppercase();
+    // Reject file-writing or row-locking clauses.
+    if upper.contains("INTO OUTFILE")
+        || upper.contains("INTO DUMPFILE")
+        || upper.contains("FOR UPDATE")
+        || upper.contains("LOCK IN SHARE MODE")
+        || upper.contains("LOAD_FILE")
+    {
+        return false;
+    }
+
+    let words: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let Some(first) = words.first().copied() else {
+        return false;
+    };
+    if !matches!(first, "SHOW" | "SELECT" | "EXPLAIN" | "DESCRIBE" | "DESC") {
+        return false;
+    }
+
+    !words.iter().any(|w| {
+        matches!(
+            *w,
+            "INSERT"
+                | "UPDATE"
+                | "DELETE"
+                | "DROP"
+                | "ALTER"
+                | "CREATE"
+                | "TRUNCATE"
+                | "REPLACE"
+                | "GRANT"
+                | "REVOKE"
+                | "SET"
+                | "CALL"
+                | "EXEC"
+                | "EXECUTE"
+                | "FLUSH"
+                | "RESET"
+                | "PURGE"
+                | "KILL"
+                | "SHUTDOWN"
+                | "LOCK"
+                | "UNLOCK"
+                | "LOAD"
+                | "IMPORT"
+                | "COPY"
+                | "DO"
+                | "HANDLER"
+                | "PREPARE"
+                | "DEALLOCATE"
+                | "RENAME"
+                | "MERGE"
+                | "VACUUM"
+                | "REINDEX"
+                | "CLUSTER"
+                | "OUTFILE"
+                | "DUMPFILE"
+                | "SYSTEM"
+        )
+    })
+}
+
+fn is_read_only_redis_cli(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !arg.starts_with('-') {
+            break;
+        }
+        if matches!(
+            arg,
+            "--eval" | "--ldb" | "--ldb-sync-mode" | "--pipe" | "--pipe-timeout" | "--rdb" | "--slave" | "--replica"
+        ) {
+            return false;
+        }
+        if matches!(
+            arg,
+            "-h" | "-p"
+                | "-s"
+                | "-a"
+                | "--pass"
+                | "--user"
+                | "-n"
+                | "-u"
+                | "-r"
+                | "-i"
+                | "--cacert"
+                | "--cacertdir"
+                | "--cert"
+                | "--key"
+                | "--sni"
+        ) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let cmd_tokens = &args[i..];
+    let Some(first) = cmd_tokens.first() else {
+        return false;
+    };
+    let verb = first.to_ascii_uppercase();
+    let second = cmd_tokens.get(1).map(|s| s.to_ascii_uppercase());
+    match verb.as_str() {
+        "PING" | "INFO" | "DBSIZE" | "TIME" | "LASTSAVE" | "ROLE" | "GET" | "TTL" | "PTTL"
+        | "TYPE" | "EXISTS" | "LLEN" | "SCARD" | "ZCARD" | "HLEN" | "STRLEN" | "XLEN" => true,
+        "CONFIG" => matches!(second.as_deref(), Some("GET")),
+        "CLIENT" => matches!(second.as_deref(), Some("LIST" | "INFO" | "ID")),
+        "SLOWLOG" => matches!(second.as_deref(), Some("GET" | "LEN")),
+        "MEMORY" => matches!(second.as_deref(), Some("STATS" | "DOCTOR" | "USAGE")),
+        "CLUSTER" => matches!(second.as_deref(), Some("INFO" | "NODES" | "SLOTS")),
+        "LATENCY" => matches!(second.as_deref(), Some("LATEST" | "HISTORY" | "DOCTOR")),
+        _ => false,
+    }
+}
+
+fn is_version_only_check(args: &[String]) -> bool {
+    matches!(
+        args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+        ["-v"] | ["-V"] | ["--version"] | ["version"] | ["-version"]
+    )
+}
+
+fn is_read_only_git(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        let flag = args[i].as_str();
+        if matches!(flag, "-C" | "--git-dir" | "--work-tree") {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let Some(sub) = args.get(i).map(String::as_str) else {
+        return false;
+    };
+    let rest = &args[i + 1..];
+    match sub {
+        "status" | "log" | "diff" | "show" | "rev-parse" | "describe" => true,
+        "branch" => !rest
+            .iter()
+            .any(|a| matches!(a.as_str(), "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--copy")),
+        "tag" => !rest
+            .iter()
+            .any(|a| matches!(a.as_str(), "-d" | "-a" | "-s" | "-f" | "--delete" | "--annotate" | "--sign")),
+        "remote" => rest.is_empty() || rest.iter().all(|a| a == "-v" || a == "--verbose"),
+        _ => false,
     }
 }
 
@@ -897,7 +1491,10 @@ fn is_known_mutator(prog: &str, args: &[String]) -> bool {
             | "rsync"
             | "dd"
     ) {
-        // Allow pure read-only package queries to fall through to the allowlist check.
+        // Allow pure read-only package queries and version checks to fall through.
+        if is_version_only_check(args) {
+            return false;
+        }
         if matches!(prog, "dpkg" | "apt" | "yum" | "dnf" | "apk")
             && args
                 .first()
@@ -1031,6 +1628,38 @@ fn is_provably_read_only(prog: &str, args: &[String]) -> bool {
             | "groups"
             | "nproc"
             | "arch"
+            | "zcat"
+            | "zgrep"
+            | "bzcat"
+            | "xzcat"
+            | "numfmt"
+            | "column"
+            | "paste"
+            | "rev"
+            | "nl"
+            | "fold"
+            | "fmt"
+            | "strings"
+            | "hexdump"
+            | "od"
+            | "diff"
+            | "cmp"
+            | "comm"
+            | "basename"
+            | "dirname"
+            | "cal"
+            | "locale"
+            | "getconf"
+            | "pstree"
+            | "pmap"
+            | "lsmod"
+            | "modinfo"
+            | "nstat"
+            | "whois"
+            | "lvs"
+            | "vgs"
+            | "pvs"
+            | "pg_isready"
     ) {
         // `sort -o` writes a file; `swapon` only safe with `--show`/`-s`.
         if prog == "sort" && args.iter().any(|a| a == "-o" || a.starts_with("-o") || a.starts_with("--output")) {
@@ -1108,17 +1737,103 @@ fn is_provably_read_only(prog: &str, args: &[String]) -> bool {
         }
         "service" => args.len() == 2 && args[1] == "status",
         "crontab" => args.iter().any(|a| a == "-l") && !args.iter().any(|a| a == "-e" || a == "-r"),
-        "docker" => {
+        "docker" | "podman" | "nerdctl" => {
             let sub = first_non_flag(args);
             match sub {
                 Some("ps" | "images" | "inspect" | "logs" | "info" | "version" | "top" | "port" | "diff") => true,
                 Some("stats") => args.iter().any(|a| a == "--no-stream"),
+                Some("events") => args.iter().any(|a| a == "--until" || a.starts_with("--until=")),
                 Some("network" | "volume" | "image" | "container") => {
                     args.iter().any(|a| matches!(a.as_str(), "ls" | "list" | "inspect"))
                 }
                 Some("compose") => args.iter().any(|a| matches!(a.as_str(), "ps" | "logs" | "config" | "images")),
                 _ => false,
             }
+        }
+        "crictl" => {
+            matches!(
+                first_non_flag(args),
+                Some("ps" | "pods" | "images" | "inspect" | "inspectp" | "inspecti" | "logs" | "info" | "version" | "stats")
+            )
+        }
+        "hostnamectl" => args.is_empty() || matches!(first_non_flag(args), Some("status" | "hostname")),
+        "localectl" => args.is_empty() || matches!(first_non_flag(args), Some("status" | "list-locales" | "list-keymaps")),
+        "resolvectl" => args.is_empty() || matches!(first_non_flag(args), Some("status" | "statistics" | "dns" | "domain" | "query")),
+        "loginctl" => {
+            args.is_empty()
+                || matches!(
+                    first_non_flag(args),
+                    Some("list-sessions" | "list-users" | "list-seats" | "session-status" | "user-status" | "show-session" | "show-user")
+                )
+        }
+        "blkid" => !args.iter().any(|a| a == "-w" || a == "--write-cache"),
+        "dmidecode" => !args.iter().any(|a| a == "--dump-bin"),
+        "arp" => !args.iter().any(|a| matches!(a.as_str(), "-s" | "-d" | "-f")),
+        "ethtool" => {
+            !args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-s" | "--change"
+                        | "-K"
+                        | "--offload"
+                        | "-G"
+                        | "--set-ring"
+                        | "-C"
+                        | "--coalesce"
+                        | "-r"
+                        | "--negotiate"
+                        | "-p"
+                        | "--identify"
+                        | "-E"
+                        | "--change-eeprom"
+                        | "-L"
+                        | "--set-channels"
+                )
+            })
+        }
+        "tar" => {
+            let has_list = args.iter().any(|a| {
+                a == "--list" || (a.starts_with('-') && !a.starts_with("--") && a.contains('t'))
+            });
+            let has_mut = args.iter().any(|a| {
+                matches!(a.as_str(), "--create" | "--extract" | "--get" | "--append" | "--update" | "--delete")
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a.chars().any(|c| matches!(c, 'c' | 'x' | 'r' | 'u')))
+            });
+            has_list && !has_mut
+        }
+        "unzip" => args.iter().any(|a| matches!(a.as_str(), "-l" | "-Z")),
+        "git" => is_read_only_git(args),
+        "supervisorctl" => matches!(first_non_flag(args), Some("status" | "pid" | "version" | "avail")),
+        "apache2ctl" | "httpd" => {
+            !args.is_empty()
+                && args
+                    .iter()
+                    .all(|a| matches!(a.as_str(), "-t" | "-S" | "-M" | "-V" | "-v" | "-l"))
+        }
+        "haproxy" => args.iter().any(|a| matches!(a.as_str(), "-c" | "-v" | "-vv")),
+        "smartctl" => {
+            args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-a" | "-H" | "-i" | "-A" | "-l" | "--all" | "--health" | "--info"
+                )
+            }) && !args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-s" | "-t" | "-X" | "--smart" | "--test"))
+        }
+        "zpool" => matches!(first_non_flag(args), Some("status" | "list" | "iostat" | "history" | "get")),
+        "zfs" => matches!(first_non_flag(args), Some("list" | "get")),
+        "mysqladmin" => {
+            matches!(
+                first_non_flag(args),
+                Some("status" | "ping" | "version" | "processlist" | "variables" | "extended-status")
+            )
+        }
+        "node" | "npm" | "pnpm" | "yarn" | "pip" | "pip3" | "python" | "python3" | "java" | "go"
+        | "php" | "ruby" | "perl" | "rustc" | "cargo" | "gcc" | "g++" | "clang" => {
+            is_version_only_check(args)
         }
         "kubectl" => {
             matches!(
@@ -1464,6 +2179,123 @@ mod tests {
                 "expected L2+ for `{cmd}`, got {res:?}"
             );
             assert_ne!(res.mutability, CommandMutability::ReadIntent);
+        }
+    }
+
+    #[test]
+    fn classifies_nested_exec_wrappers_recursively_and_fail_closed() {
+        let container_reads = [
+            "docker exec carwin sh -c 'cat /var/www/carwin/carwin/wsgi.ini'",
+            "docker exec carwin sh -c 'cat /sys/fs/cgroup/memory.events; echo ---; cat /sys/fs/cgroup/memory.peak'",
+            "podman exec app ps -eo pid,rss,comm --sort=-rss | head -n 10",
+            "docker compose -f compose.yml exec web cat /etc/nginx/nginx.conf",
+            "kubectl -n prod exec api-0 -- cat /proc/meminfo",
+        ];
+        for cmd in container_reads {
+            let res = classify_shell_command(cmd);
+            assert_eq!(
+                res.tier,
+                ShellRiskTier::L1SensitiveRead,
+                "expected L1SensitiveRead for `{cmd}`, got {res:?}"
+            );
+            assert_eq!(res.mutability, CommandMutability::ReadIntent);
+        }
+
+        let local_sh_read = classify_shell_command("sh -c 'cat /etc/os-release; free -m'");
+        assert_eq!(local_sh_read.tier, ShellRiskTier::L0SafeRead);
+        assert_eq!(local_sh_read.mutability, CommandMutability::ReadIntent);
+
+        // Read-only SQL inside container exec is proven L1SensitiveRead (ReadIntent).
+        let mysql_query = classify_shell_command(
+            "docker exec mysql-db sh -c 'mysql -uroot -e \"SHOW GLOBAL VARIABLES\"'",
+        );
+        assert_eq!(mysql_query.tier, ShellRiskTier::L1SensitiveRead);
+        assert_eq!(mysql_query.mutability, CommandMutability::ReadIntent);
+
+        // Unrecognized custom CLI still fails closed to L2 Unknown (not Mutating).
+        let custom_cli = classify_shell_command("docker exec app sh -c 'myapp-ctl status'");
+        assert_eq!(custom_cli.tier, ShellRiskTier::L2ControlledWrite);
+        assert_eq!(custom_cli.mutability, CommandMutability::Unknown);
+
+        // Mutating inner commands remain L2 Mutating; destructive inner commands become L3.
+        let container_write = classify_shell_command("docker exec carwin sh -c 'rm -rf /tmp/cache'");
+        assert_eq!(container_write.tier, ShellRiskTier::L2ControlledWrite);
+        assert_eq!(container_write.mutability, CommandMutability::Mutating);
+
+        let container_critical = classify_shell_command("docker exec carwin sh -c 'rm -rf /'");
+        assert_eq!(container_critical.tier, ShellRiskTier::L3DestructiveCritical);
+        assert_eq!(container_critical.mutability, CommandMutability::Mutating);
+
+        // Privileged or detached container exec must fail closed.
+        let privileged = classify_shell_command("docker exec --privileged carwin cat /etc/hostname");
+        assert!(privileged.tier >= ShellRiskTier::L2ControlledWrite);
+        assert_ne!(privileged.mutability, CommandMutability::ReadIntent);
+    }
+
+    #[test]
+    fn classifies_expanded_read_only_ops_tools_and_blocks_mutations() {
+        let safe_l0 = [
+            "zgrep -i error /var/log/nginx/error.log.1.gz | tail -n 50",
+            "pstree -ap",
+            "pmap -x 1 | tail -n 5",
+            "git -C /srv/app status",
+            "git log -n 5 --oneline",
+            "tar -ztf /tmp/backup.tar.gz | head -n 20",
+            "supervisorctl status",
+            "hostnamectl status",
+            "docker events --since 60m --until 0s",
+            "node -v && npm --version && python3 --version",
+            "for p in 59 62 66; do echo -n \"pid $p \"; grep -E 'VmRSS|Threads' /proc/$p/status 2>/dev/null; done",
+        ];
+        for cmd in safe_l0 {
+            let res = classify_shell_command(cmd);
+            assert_eq!(
+                res.tier,
+                ShellRiskTier::L0SafeRead,
+                "expected L0SafeRead for `{cmd}`, got {res:?}"
+            );
+            assert_eq!(res.mutability, CommandMutability::ReadIntent);
+        }
+
+        let safe_l1_db_cache = [
+            "mysql -uroot -e \"SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected','Max_used_connections');\"",
+            "psql -U postgres -c 'SELECT count(*) FROM pg_stat_activity;'",
+            "redis-cli -h 127.0.0.1 -p 6379 INFO memory",
+            "redis-cli CONFIG GET maxmemory",
+            "docker exec carwin sh -c 'for p in 59 62; do grep VmRSS /proc/$p/status 2>/dev/null; done'",
+        ];
+        for cmd in safe_l1_db_cache {
+            let res = classify_shell_command(cmd);
+            assert_eq!(
+                res.tier,
+                ShellRiskTier::L1SensitiveRead,
+                "expected L1SensitiveRead for `{cmd}`, got {res:?}"
+            );
+            assert_eq!(res.mutability, CommandMutability::ReadIntent);
+        }
+
+        let must_fail_closed = [
+            "mysql -uroot -e \"SELECT 1; DROP TABLE users\"",
+            "mysql -uroot -e \"SELECT * FROM users INTO OUTFILE '/tmp/x'\"",
+            "mysql -uroot -e \"UPDATE users SET admin=1\"",
+            "mysql -uroot -e \"SELECT 1 -- comment\"",
+            "psql -U postgres -c \"DELETE FROM sessions\"",
+            "psql -U postgres -c \"\\! id\"",
+            "redis-cli FLUSHALL",
+            "redis-cli CONFIG SET dir /tmp",
+            "redis-cli --eval script.lua",
+            "git branch -D main",
+            "tar -xzf /tmp/backup.tar.gz",
+            "hostnamectl set-hostname hacked",
+            "for p in 59 62; do kill -9 $p; done",
+            "for p in 59 62; do echo $p",
+        ];
+        for cmd in must_fail_closed {
+            let res = classify_shell_command(cmd);
+            assert!(
+                res.tier >= ShellRiskTier::L2ControlledWrite,
+                "security bypass! `{cmd}` classified as {res:?}"
+            );
         }
     }
 }

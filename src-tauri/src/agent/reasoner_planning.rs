@@ -217,8 +217,22 @@ fn command_history(
     );
     if input.verification_required {
         content.push_str(
-            "\nRUNTIME REQUIREMENT: A mutating or unknown command was executed. You MUST propose a single provably read-only verification command next (action propose, e.g. ls, stat, cat, head, tail, grep, wc, ss, ps, systemctl status/is-active, nginx -t, sshd -t, or ssh-keygen -lf). Do NOT chain ssh, scripts, or write/unknown commands in the verification step, and do not answer/final until that read-only verification command succeeds.",
+            "\nRUNTIME REQUIREMENT: A mutating command was executed. You MUST propose a single provably read-only verification command next (action propose, e.g. ls, stat, cat, head, tail, grep, wc, ss, ps, systemctl status/is-active, nginx -t, sshd -t, or ssh-keygen -lf). Do NOT chain write commands in the verification step, and do not answer/final until that read-only verification command succeeds.",
         );
+    } else if input.wrap_up_required {
+        content.push_str(
+            "\nRUNTIME REQUIREMENT: Tool budget is exhausted or repeated commands indicate evidence has plateaued. You MUST return action \"answer\" now synthesizing all collected findings, concrete recommendations, and any remaining unknowns. Do NOT propose another command.",
+        );
+    } else {
+        let remaining_tools = input
+            .budget
+            .max_tool_calls
+            .saturating_sub(input.budget.tool_calls_used);
+        if input.budget.tool_calls_used > 0 && remaining_tools <= 2 {
+            content.push_str(&format!(
+                "\nRUNTIME HINT: Only {remaining_tools} tool call(s) remain in this turn's budget. Unless one critical unknown still blocks the answer, use action \"answer\" now."
+            ));
+        }
     }
     if let Some(context) = host_context {
         content.push_str(&format!(
@@ -286,20 +300,43 @@ fn command_history(
         "role": "user",
         "content": content
     })];
-    // Enforce real context window budget: keep full details for the most recent
-    // 6 observations and compact older ones into bounded summaries so BYOK turns
-    // never overflow provider context limits.
-    let char_budget = (max_context_tokens as usize).saturating_mul(2).clamp(16_000, 180_000);
-    let mut used_chars = content.len();
-    let total_obs = input.observations.len();
-    let full_window_start = total_obs.saturating_sub(6);
+    // Enforce real context window budget from newest to oldest instead of a
+    // hard 6-observation cliff: keep full details for as many observations as
+    // fit in `char_budget`, and compact only the oldest ones when space is tight.
+    let char_budget = (max_context_tokens as usize)
+        .saturating_mul(2)
+        .clamp(16_000, 180_000);
+    let mut remaining_budget = char_budget.saturating_sub(content.len());
+    let mut keep_full = vec![false; input.observations.len()];
+    for (idx, observation) in input.observations.iter().enumerate().rev() {
+        let raw_len = observation
+            .detail
+            .as_deref()
+            .map(|d| d.len().min(12_000))
+            .unwrap_or(4);
+        let entry_overhead = observation.summary.len().saturating_add(96);
+        let needed = raw_len.saturating_add(entry_overhead);
+        // Always keep at least the latest 2 observations in full (bounded to 12 KB).
+        let is_latest_pair = idx + 2 >= input.observations.len();
+        if is_latest_pair || needed <= remaining_budget {
+            keep_full[idx] = true;
+            remaining_budget = remaining_budget.saturating_sub(needed);
+        } else {
+            break;
+        }
+    }
+
+    let analyses_by_id: std::collections::HashMap<uuid::Uuid, &str> = input
+        .assistant_analyses
+        .iter()
+        .filter_map(|(id, text)| id.map(|uuid| (uuid, text.as_str())))
+        .collect();
+
     for (idx, observation) in input.observations.iter().enumerate() {
-        let is_recent = idx >= full_window_start;
-        let detail = if is_recent {
+        let detail = if keep_full[idx] {
             let raw = observation.detail.as_deref().unwrap_or("none");
-            let remaining = char_budget.saturating_sub(used_chars).min(12_000);
-            if raw.len() > remaining {
-                let mut end = remaining;
+            if raw.len() > 12_000 {
+                let mut end = 12_000;
                 while end > 0 && !raw.is_char_boundary(end) {
                     end -= 1;
                 }
@@ -322,11 +359,19 @@ fn command_history(
             observation.summary,
             detail
         );
-        used_chars = used_chars.saturating_add(entry.len());
         history.push(json!({
             "role": "user",
             "content": entry
         }));
+        if let Some(analysis) = observation
+            .tool_call_id
+            .and_then(|id| analyses_by_id.get(&id).copied())
+        {
+            history.push(json!({
+                "role": "assistant",
+                "content": analysis
+            }));
+        }
     }
     for reply in input.user_replies {
         if reply.trim() != input.goal.trim() {
@@ -519,6 +564,8 @@ mod tests {
                 time_budget_ms: 60_000,
             },
             verification_required: false,
+            wrap_up_required: false,
+            assistant_analyses: &[],
             context,
         }
     }
@@ -798,5 +845,45 @@ mod tests {
         let summary = summarize_local_observation(&observation);
         assert!(summary.contains("94%"));
         assert!(!summary.contains("/dev/sda2"));
+    }
+
+    #[test]
+    fn command_history_retains_more_than_six_observations_within_budget_and_interleaves_analyses() {
+        let context = snapshot(Vec::new(), ContextBudget::default(), 1);
+        let first_id = uuid::Uuid::new_v4();
+        let mut observations = Vec::new();
+        for idx in 0..10 {
+            observations.push(Observation {
+                tool_call_id: Some(if idx == 0 { first_id } else { uuid::Uuid::new_v4() }),
+                tool_name: Some("agent.command".into()),
+                success: true,
+                error_code: None,
+                summary: format!("Command {idx} completed"),
+                detail: Some(format!(
+                    "Command: check-{idx}\nExit code: 0\nstdout:\nMARKER_OUTPUT_{idx}\nstderr:\n"
+                )),
+            });
+        }
+        let analyses = vec![(Some(first_id), "Confirmed wsgi.ini workers=4".to_owned())];
+        let mut input = sample_input("Diagnose memory usage", &observations, &context);
+        input.assistant_analyses = &analyses;
+        input.wrap_up_required = true;
+
+        let history = command_history(&input, None, 64_000);
+        // Header should include wrap-up requirement.
+        assert!(history[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("MUST return action \"answer\" now"));
+        // Even the oldest observation (idx 0, 10 turns ago) keeps full stdout within budget.
+        assert!(history.iter().any(|msg| msg["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("MARKER_OUTPUT_0")));
+        // Assistant analysis is interleaved with role = "assistant".
+        assert!(history.iter().any(|msg| {
+            msg["role"] == "assistant"
+                && msg["content"].as_str() == Some("Confirmed wsgi.ini workers=4")
+        }));
     }
 }
