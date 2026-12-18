@@ -1,6 +1,6 @@
 [package]
 name = "runory"
-version = "0.3.4"
+version = "0.3.5"
 description = "Runory SSH infrastructure client"
 authors = ["Runory"]
 edition = "2021"
