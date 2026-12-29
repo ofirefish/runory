@@ -168,6 +168,7 @@ pub async fn connect_baota_profile(
     tracing::info!(profile_id = %request.profile_id, "connecting Baota WebSSH terminal");
     let session_id = match baota_sessions
         .connect(
+            request.profile_id,
             &parsed,
             &auth,
             effective_pin.as_deref(),

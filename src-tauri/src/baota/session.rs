@@ -40,6 +40,7 @@ struct BaotaResizePayload {
 }
 
 struct BaotaSessionHandle {
+    profile_id: Uuid,
     tx: mpsc::UnboundedSender<Message>,
     abort: tokio::task::AbortHandle,
 }
@@ -54,8 +55,21 @@ impl BaotaSessionManager {
         self.sessions.read().await.contains_key(&session_id)
     }
 
+    /// Returns an active Baota WebSSH session for `profile_id` without
+    /// initiating any background reconnection or login prompt.
+    pub async fn active_session_for_profile(&self, profile_id: Uuid) -> Option<SessionId> {
+        self.sessions
+            .read()
+            .await
+            .iter()
+            .find(|(_, handle)| handle.profile_id == profile_id)
+            .map(|(session_id, _)| *session_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         &self,
+        profile_id: Uuid,
         parsed: &ParsedBaotaUrl,
         auth: &CachedBaotaAuth,
         pinned_fingerprint: Option<&str>,
@@ -195,6 +209,7 @@ impl BaotaSessionManager {
         self.sessions.write().await.insert(
             session_id,
             BaotaSessionHandle {
+                profile_id,
                 tx,
                 abort: task.abort_handle(),
             },

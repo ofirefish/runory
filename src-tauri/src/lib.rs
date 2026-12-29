@@ -364,12 +364,16 @@ pub fn run() {
                 known_host_repository,
                 Arc::new(Mutex::new(())),
             ));
+            let baota_auth_for_server_mcp = app.state::<baota::BaotaAuthManager>().inner().clone();
+            let baota_sessions_for_server_mcp = app.state::<baota::BaotaSessionManager>().inner().clone();
             let server_mcp = ServerMcpService::new(
                 data_directory.join("server-mcp.json"),
                 credentials.clone(),
                 profile_service_for_server_mcp,
                 sessions_for_server_mcp,
                 bastion_for_server_mcp,
+                baota_auth_for_server_mcp,
+                baota_sessions_for_server_mcp,
                 agent_policy_for_server_mcp,
                 cloud_policy_for_server_mcp,
                 agent_audit,

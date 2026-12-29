@@ -50,7 +50,6 @@ export function Workspace({ visible = true, onSelectServer, titlebarTabsHost, on
   const inspectorRoute = inspectorProfile?.connectionRoute;
   const inspectorSupportsMcp =
     inspectorRoute !== undefined &&
-    inspectorRoute.type !== "baotaPanel" &&
     !(inspectorRoute.type === "bastion" && inspectorRoute.provider === "jumpserver" && Boolean(inspectorRoute.webLuna));
   const activeConnectionRoute = activeProfile?.connectionRoute;
   const activeJumpProfile = activeConnectionRoute?.type === "jumpHost"

@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -24,18 +24,26 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::agent::artifact::{
-    artifact_read, artifact_search, artifact_tail, ArtifactStore, InMemoryArtifactStore,
+    artifact_read, artifact_reference, artifact_search, artifact_tail, store_large_output,
+    ArtifactStore, InMemoryArtifactStore,
 };
 use crate::agent::audit::{now_epoch_ms, AgentAuditRecord, AgentAuditService};
 use crate::agent::primitives::{exec_run, fs_read, sha256_hex};
 use crate::agent::redaction::redact_text;
 use crate::agent::shell_ast::{classify_shell_command, ShellRiskTier};
 use crate::agent::transport::{SessionTransport, UnifiedSessionTransport};
+use crate::baota::exec::{
+    build_baota_list_dir_script, build_baota_read_file_script, parse_baota_list_dir_output,
+    parse_baota_read_file_output, run_baota_webssh_script,
+};
+use crate::baota::{parse_baota_panel_url, BaotaAuthManager, BaotaSessionManager, ParsedBaotaUrl};
 use crate::cloud::{CloudPolicyAction, CloudPolicyService};
 use crate::connection::BastionSessionBridge;
 use crate::credentials::CredentialService;
-use crate::dashboard::DashboardService;
-use crate::domain::{AppError, AppResult, CredentialKind, ServerProfile, SessionId};
+use crate::dashboard::{parse_dashboard, DashboardService, METRICS_SCRIPT};
+use crate::domain::{
+    AppError, AppResult, ConnectionRoute, CredentialKind, ServerProfile, SessionId,
+};
 use crate::policy::{
     AgentPolicyService, PolicyDecision, PolicyEvaluationRequest, PolicyExecutionStrategy,
     PolicyInvocationSource, PolicyTarget,
@@ -58,6 +66,7 @@ use super::server_rpc::{slice_lines_numbered, McpToolFailure, ServerMcpBackend};
 const MAX_LIST_DIR_ENTRIES: usize = 500;
 const MAX_READONLY_EXEC_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_READONLY_EXEC_TIMEOUT_SECS: u64 = 30;
+const INLINE_OUTPUT_LIMIT_BYTES: usize = 8 * 1024;
 
 struct ServerMcpRuntime {
     /// Active bearer tokens cached in memory while enabled. Never logged or persisted here.
@@ -66,6 +75,8 @@ struct ServerMcpRuntime {
     sessions: HashMap<Uuid, Uuid>,
     /// Ephemeral per-server artifact store (purged on disable, rotate, or shutdown).
     artifacts: HashMap<Uuid, Arc<InMemoryArtifactStore>>,
+    /// Serializes background Baota `/webssh` executions per server profile.
+    baota_locks: HashMap<Uuid, Arc<Mutex<()>>>,
     /// Content-free in-memory counters for UI feedback.
     stats: HashMap<Uuid, ServerMcpRuntimeStats>,
     #[cfg(not(mobile))]
@@ -78,6 +89,7 @@ impl Default for ServerMcpRuntime {
             tokens: HashMap::new(),
             sessions: HashMap::new(),
             artifacts: HashMap::new(),
+            baota_locks: HashMap::new(),
             stats: HashMap::new(),
             #[cfg(not(mobile))]
             listener: None,
@@ -95,6 +107,8 @@ pub(crate) struct ServerMcpService {
     profiles: ProfileService,
     ssh: ServerSessionManager,
     bastion: BastionSessionBridge,
+    baota_auth: BaotaAuthManager,
+    baota_sessions: BaotaSessionManager,
     policy: AgentPolicyService,
     cloud_policy: CloudPolicyService,
     audit: AgentAuditService,
@@ -108,6 +122,8 @@ impl ServerMcpService {
         profiles: ProfileService,
         ssh: ServerSessionManager,
         bastion: BastionSessionBridge,
+        baota_auth: BaotaAuthManager,
+        baota_sessions: BaotaSessionManager,
         policy: AgentPolicyService,
         cloud_policy: CloudPolicyService,
         audit: AgentAuditService,
@@ -121,6 +137,8 @@ impl ServerMcpService {
             profiles,
             ssh,
             bastion,
+            baota_auth,
+            baota_sessions,
             policy,
             cloud_policy,
             audit,
@@ -556,10 +574,75 @@ impl ServerMcpService {
         self.bastion.active_session_for_profile(profile_id).await
     }
 
+    async fn is_profile_session_connected(&self, profile: &ServerProfile) -> bool {
+        if matches!(profile.connection_route, ConnectionRoute::BaotaPanel { .. }) {
+            return self
+                .baota_sessions
+                .active_session_for_profile(profile.id)
+                .await
+                .is_some()
+                && self.baota_auth.get_cached(profile.id).await.is_some();
+        }
+        self.active_session(profile.id).await.is_some()
+    }
+
+    async fn baota_exec_lock(&self, profile_id: Uuid) -> Arc<Mutex<()>> {
+        let mut runtime = self.runtime.write().await;
+        Arc::clone(
+            runtime
+                .baota_locks
+                .entry(profile_id)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    async fn require_baota_context(
+        &self,
+        profile: &ServerProfile,
+    ) -> Result<
+        (
+            ParsedBaotaUrl,
+            crate::baota::CachedBaotaAuth,
+            Option<String>,
+        ),
+        McpToolFailure,
+    > {
+        let ConnectionRoute::BaotaPanel {
+            ref panel_url,
+            ref tls_fingerprint,
+            ..
+        } = profile.connection_route
+        else {
+            return Err(McpToolFailure::from(AppError::InvalidProfile));
+        };
+        if self
+            .baota_sessions
+            .active_session_for_profile(profile.id)
+            .await
+            .is_none()
+        {
+            return Err(McpToolFailure::new(
+                "SESSION_NOT_CONNECTED",
+                "Baota server is not connected in Runory. Connect the Baota terminal session in Runory first; MCP never reconnects silently.",
+            ));
+        }
+        let auth = self
+            .baota_auth
+            .get_cached(profile.id)
+            .await
+            .ok_or_else(|| McpToolFailure::from(AppError::BaotaAuthExpired))?;
+        let parsed = parse_baota_panel_url(panel_url).map_err(McpToolFailure::from)?;
+        let pin = self
+            .baota_auth
+            .effective_tls_pin(profile.id, tls_fingerprint.as_deref())
+            .await;
+        Ok((parsed, auth, pin))
+    }
+
     async fn build_status(&self, profile: &ServerProfile) -> ServerMcpEndpointStatus {
         let supported = is_supported_route(&profile.connection_route);
         let platform_supported = cfg!(not(mobile));
-        let session_connected = self.active_session(profile.id).await.is_some();
+        let session_connected = self.is_profile_session_connected(profile).await;
 
         let (enabled, persist_token, alias, capabilities, preferred_port) = {
             let config = self.config.read().await;
@@ -734,9 +817,25 @@ impl ServerMcpService {
 
 fn purge_profile_runtime_ephemeral(runtime: &mut ServerMcpRuntime, profile_id: Uuid) {
     runtime.artifacts.remove(&profile_id);
+    runtime.baota_locks.remove(&profile_id);
     runtime
         .sessions
         .retain(|_, owner_profile_id| *owner_profile_id != profile_id);
+}
+
+fn truncate_utf8_preview(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n...[truncated, {} total bytes; inspect via server_inspect_artifact]",
+        &text[..end],
+        text.len()
+    )
 }
 
 /// Checks if a shell command using `sudo` explicitly passes `-n` / `--non-interactive`.
@@ -853,7 +952,7 @@ impl ServerMcpBackend for ServerMcpService {
                 ResourceImpact::Low,
             )
             .await?;
-        let connected = self.active_session(profile_id).await.is_some();
+        let connected = self.is_profile_session_connected(&profile).await;
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         self.record_audit(
             &profile,
@@ -868,12 +967,20 @@ impl ServerMcpBackend for ServerMcpService {
             None,
         )
         .await;
+        let (route_kind, panel_url) = match &profile.connection_route {
+            ConnectionRoute::BaotaPanel { panel_url, .. } => ("baota", Some(panel_url.as_str())),
+            ConnectionRoute::JumpHost { .. } => ("jump_host", None),
+            ConnectionRoute::Bastion { .. } => ("bastion", None),
+            ConnectionRoute::Direct => ("direct", None),
+        };
         Ok(json!({
             "profileId": profile.id,
             "name": profile.name,
             "host": profile.host,
             "port": profile.port,
             "username": profile.username,
+            "connectionRoute": route_kind,
+            "panelUrl": panel_url,
             "environment": profile.environment,
             "osDistribution": profile.os_distribution.map(|d| d.display_label()),
             "sessionConnected": connected,
@@ -917,9 +1024,29 @@ impl ServerMcpBackend for ServerMcpService {
                 ResourceImpact::Low,
             )
             .await?;
-        let session_id = self.require_connected_session(profile_id).await?;
-        let transport = UnifiedSessionTransport::new(&self.ssh, Some(&self.bastion));
-        let outcome = DashboardService::overview_with_transport(&transport, session_id).await;
+        let outcome = if matches!(profile.connection_route, ConnectionRoute::BaotaPanel { .. }) {
+            let (parsed, auth, pin) = self.require_baota_context(&profile).await?;
+            let lock = self.baota_exec_lock(profile_id).await;
+            let _serial = lock.lock().await;
+            match run_baota_webssh_script(
+                &parsed,
+                &auth,
+                pin.as_deref(),
+                METRICS_SCRIPT,
+                Duration::from_secs(15),
+            )
+            .await
+            {
+                Ok(exec) if exec.exit_code == 90 => Err(AppError::UnsupportedRemote),
+                Ok(exec) if exec.exit_code == 0 => parse_dashboard(&exec.output),
+                Ok(_) => Err(AppError::ExecFailed),
+                Err(error) => Err(error),
+            }
+        } else {
+            let session_id = self.require_connected_session(profile_id).await?;
+            let transport = UnifiedSessionTransport::new(&self.ssh, Some(&self.bastion));
+            DashboardService::overview_with_transport(&transport, session_id).await
+        };
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
         match outcome {
@@ -1080,18 +1207,91 @@ impl ServerMcpBackend for ServerMcpService {
             )
             .await?;
 
-        let session_id = self.require_connected_session(profile_id).await?;
-        let transport = UnifiedSessionTransport::new(&self.ssh, Some(&self.bastion));
         let artifacts = self.artifact_store_for(profile_id).await;
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
         let max_timeout = caps
             .max_exec_timeout_secs
             .clamp(1, MAX_READONLY_EXEC_TIMEOUT_SECS);
-        let bounded_timeout = Some(
-            timeout_secs
-                .unwrap_or(DEFAULT_READONLY_EXEC_TIMEOUT_SECS.min(max_timeout))
-                .clamp(1, max_timeout),
-        );
+        let effective_timeout = timeout_secs
+            .unwrap_or(DEFAULT_READONLY_EXEC_TIMEOUT_SECS.min(max_timeout))
+            .clamp(1, max_timeout);
+
+        if matches!(profile.connection_route, ConnectionRoute::BaotaPanel { .. }) {
+            let (parsed, auth, pin) = self.require_baota_context(&profile).await?;
+            let lock = self.baota_exec_lock(profile_id).await;
+            let _serial = lock.lock().await;
+            let baota_result = run_baota_webssh_script(
+                &parsed,
+                &auth,
+                pin.as_deref(),
+                command,
+                Duration::from_secs(effective_timeout),
+            )
+            .await;
+            let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            return match baota_result {
+                Ok(exec_out) => {
+                    let (redacted, _) = redact_text(&exec_out.output);
+                    let artifact = if redacted.len() > INLINE_OUTPUT_LIMIT_BYTES {
+                        store_large_output(
+                            artifacts.as_ref(),
+                            profile_id,
+                            Uuid::new_v4(),
+                            "exec.run",
+                            "Large Baota command output offloaded to ephemeral artifact",
+                            &redacted,
+                            now_epoch_ms(),
+                        )
+                        .ok()
+                        .map(|stored| artifact_reference(&stored))
+                    } else {
+                        None
+                    };
+                    self.record_audit(
+                        &profile,
+                        session_scope,
+                        "mcp_server.exec_readonly",
+                        command,
+                        risk_tier,
+                        policy_version,
+                        &policy_decision,
+                        Some(exec_out.exit_code),
+                        duration_ms,
+                        None,
+                    )
+                    .await;
+                    Ok(json!({
+                        "exitCode": exec_out.exit_code,
+                        "stdout": truncate_utf8_preview(&redacted, INLINE_OUTPUT_LIMIT_BYTES),
+                        "stderr": "",
+                        "durationMs": exec_out.duration_ms,
+                        "riskTier": risk_tier,
+                        "transport": "baota-webssh",
+                        "artifact": artifact
+                    }))
+                }
+                Err(error) => {
+                    self.record_audit(
+                        &profile,
+                        session_scope,
+                        "mcp_server.exec_readonly",
+                        command,
+                        risk_tier,
+                        policy_version,
+                        &policy_decision,
+                        None,
+                        duration_ms,
+                        Some(error.code()),
+                    )
+                    .await;
+                    Err(McpToolFailure::from(error))
+                }
+            };
+        }
+
+        let session_id = self.require_connected_session(profile_id).await?;
+        let transport = UnifiedSessionTransport::new(&self.ssh, Some(&self.bastion));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let bounded_timeout = Some(effective_timeout);
 
         let result = exec_run(
             &transport,
@@ -1213,9 +1413,91 @@ impl ServerMcpBackend for ServerMcpService {
             )
             .await?;
 
+        let artifacts = self.artifact_store_for(profile_id).await;
+
+        if matches!(profile.connection_route, ConnectionRoute::BaotaPanel { .. }) {
+            let (parsed, auth, pin) = self.require_baota_context(&profile).await?;
+            let lock = self.baota_exec_lock(profile_id).await;
+            let _serial = lock.lock().await;
+            let script = build_baota_read_file_script(path);
+            let exec_outcome = run_baota_webssh_script(
+                &parsed,
+                &auth,
+                pin.as_deref(),
+                &script,
+                Duration::from_secs(30),
+            )
+            .await;
+            let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let parsed_file = exec_outcome
+                .and_then(|out| parse_baota_read_file_output(out.exit_code, &out.output));
+            return match parsed_file {
+                Ok((resolved_path, raw)) => {
+                    let sha256 = sha256_hex(raw.as_bytes());
+                    let total_lines = raw.lines().count();
+                    let total_bytes = raw.len();
+                    let (redacted, _) = redact_text(&raw);
+                    let artifact = if redacted.len() > INLINE_OUTPUT_LIMIT_BYTES {
+                        store_large_output(
+                            artifacts.as_ref(),
+                            profile_id,
+                            Uuid::new_v4(),
+                            "fs.read",
+                            &format!("File content for {resolved_path}"),
+                            &redacted,
+                            now_epoch_ms(),
+                        )
+                        .ok()
+                        .map(|stored| artifact_reference(&stored))
+                    } else {
+                        None
+                    };
+                    let numbered = slice_lines_numbered(&redacted, start_line, line_count);
+                    let (safe_numbered, _) = redact_text(&numbered);
+                    self.record_audit(
+                        &profile,
+                        session_scope,
+                        "mcp_server.read_file",
+                        &resolved_path,
+                        "l0_safe_read",
+                        policy_version,
+                        &policy_decision,
+                        Some(0),
+                        duration_ms,
+                        None,
+                    )
+                    .await;
+                    Ok(json!({
+                        "resolvedPath": resolved_path,
+                        "sha256": sha256,
+                        "totalLines": total_lines,
+                        "totalBytes": total_bytes,
+                        "startLine": start_line.unwrap_or(1).max(1),
+                        "content": safe_numbered,
+                        "artifact": artifact
+                    }))
+                }
+                Err(error) => {
+                    self.record_audit(
+                        &profile,
+                        session_scope,
+                        "mcp_server.read_file",
+                        path,
+                        "l0_safe_read",
+                        policy_version,
+                        &policy_decision,
+                        None,
+                        duration_ms,
+                        Some(error.code()),
+                    )
+                    .await;
+                    Err(McpToolFailure::from(error))
+                }
+            };
+        }
+
         let session_id = self.require_connected_session(profile_id).await?;
         let transport = UnifiedSessionTransport::new(&self.ssh, Some(&self.bastion));
-        let artifacts = self.artifact_store_for(profile_id).await;
 
         let result = fs_read(
             &transport,
@@ -1323,6 +1605,64 @@ impl ServerMcpBackend for ServerMcpService {
                 ResourceImpact::Low,
             )
             .await?;
+
+        if matches!(profile.connection_route, ConnectionRoute::BaotaPanel { .. }) {
+            let (parsed, auth, pin) = self.require_baota_context(&profile).await?;
+            let lock = self.baota_exec_lock(profile_id).await;
+            let _serial = lock.lock().await;
+            let script = build_baota_list_dir_script(path, MAX_LIST_DIR_ENTRIES);
+            let exec_outcome = run_baota_webssh_script(
+                &parsed,
+                &auth,
+                pin.as_deref(),
+                &script,
+                Duration::from_secs(20),
+            )
+            .await;
+            let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let parsed_dir = exec_outcome.and_then(|out| {
+                parse_baota_list_dir_output(out.exit_code, &out.output, MAX_LIST_DIR_ENTRIES)
+            });
+            return match parsed_dir {
+                Ok((resolved_dir, entries, truncated)) => {
+                    self.record_audit(
+                        &profile,
+                        profile_id,
+                        "mcp_server.list_directory",
+                        &resolved_dir,
+                        "l0_safe_read",
+                        policy_version,
+                        &policy_decision,
+                        Some(0),
+                        duration_ms,
+                        None,
+                    )
+                    .await;
+                    Ok(json!({
+                        "path": resolved_dir,
+                        "entryCount": entries.len(),
+                        "truncated": truncated,
+                        "entries": entries
+                    }))
+                }
+                Err(error) => {
+                    self.record_audit(
+                        &profile,
+                        profile_id,
+                        "mcp_server.list_directory",
+                        path,
+                        "l0_safe_read",
+                        policy_version,
+                        &policy_decision,
+                        None,
+                        duration_ms,
+                        Some(error.code()),
+                    )
+                    .await;
+                    Err(McpToolFailure::from(error))
+                }
+            };
+        }
 
         let session_id = self.require_connected_session(profile_id).await?;
         let transport = UnifiedSessionTransport::new(&self.ssh, Some(&self.bastion));
@@ -1504,6 +1844,8 @@ mod tests {
             profiles,
             ServerSessionManager::default(),
             BastionSessionBridge::new(),
+            BaotaAuthManager::default(),
+            BaotaSessionManager::default(),
             policy,
             cloud_policy,
             audit.clone(),
@@ -1617,6 +1959,8 @@ mod tests {
             profiles,
             ServerSessionManager::default(),
             BastionSessionBridge::new(),
+            BaotaAuthManager::default(),
+            BaotaSessionManager::default(),
             AgentPolicyService::default(),
             CloudPolicyService::at_path(dir.path().join("cloud-policy.json")).expect("cloud"),
             audit,

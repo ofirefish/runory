@@ -1,8 +1,10 @@
 mod auth;
+pub(crate) mod exec;
 mod panel_webview;
 mod session;
 mod tls;
 
+pub(crate) use auth::CachedBaotaAuth;
 pub use auth::{BaotaAuthManager, BaotaAutofillCredentials};
 pub use panel_webview::{
     build_jumpserver_luna_url, close_jumpserver_luna_webview, close_panel_webview,
@@ -145,8 +147,8 @@ mod tests {
         assert_eq!(http.origin, "http://192.168.1.10:39131");
         assert_eq!(http.ws_url.as_str(), "ws://192.168.1.10:39131/webssh");
 
-        let https = parse_baota_panel_url("https://panel.example.com:14031/entry")
-            .expect("parse https");
+        let https =
+            parse_baota_panel_url("https://panel.example.com:14031/entry").expect("parse https");
         assert!(https.is_https);
         assert_eq!(https.port, 14031);
         assert_eq!(https.origin, "https://panel.example.com:14031");

@@ -126,7 +126,11 @@ export function McpServersPage({
         }
         const q = query.trim().toLowerCase();
         if (!q) return true;
-        return `${profile.name} ${profile.host} ${profile.username} ${slug}`
+        const address =
+          profile.connectionRoute.type === "baotaPanel"
+            ? profile.connectionRoute.panelUrl
+            : `${profile.username}@${profile.host}:${profile.port}`;
+        return `${profile.name} ${address} ${slug}`
           .toLowerCase()
           .includes(q);
       });
@@ -418,8 +422,15 @@ export function McpServersPage({
                     </div>
                     <div className="flex flex-wrap items-center gap-3 text-xs text-[hsl(var(--muted))]">
                       <span className="font-mono">
-                        {profile.username}@{profile.host}:{profile.port}
+                        {profile.connectionRoute.type === "baotaPanel"
+                          ? profile.connectionRoute.panelUrl
+                          : `${profile.username}@${profile.host}:${profile.port}`}
                       </span>
+                      {profile.connectionRoute.type === "baotaPanel" && (
+                        <span className="rounded border px-1.5 py-0.5 text-[10px]">
+                          {t("profile.routeBaota")}
+                        </span>
+                      )}
                       {enabled && status && (
                         <>
                           <span className="inline-flex items-center gap-1">

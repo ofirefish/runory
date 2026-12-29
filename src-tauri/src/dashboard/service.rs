@@ -7,7 +7,7 @@ use crate::domain::{
 };
 use crate::ssh::{RemoteCommand, RemoteExecResult, ServerSessionManager};
 
-const METRICS_SCRIPT: &str = r#"
+pub(crate) const METRICS_SCRIPT: &str = r#"
 test -r /proc/stat -a -r /proc/meminfo -a -r /proc/uptime || exit 90
 read tag u n s i w q z st g gn < /proc/stat
 t1=$((u+n+s+i+w+q+z+st)); i1=$((i+w)); sleep 0.25
@@ -114,7 +114,7 @@ fn ensure_supported(result: &RemoteExecResult) -> AppResult<()> {
     }
 }
 
-fn parse_dashboard(output: &str) -> AppResult<ServerDashboard> {
+pub(crate) fn parse_dashboard(output: &str) -> AppResult<ServerDashboard> {
     let mut dashboard = ServerDashboard {
         cpu_usage_percent: 0.0,
         memory_used_bytes: 0,

@@ -218,9 +218,10 @@ pub(crate) fn normalize_alias(raw: Option<String>) -> AppResult<Option<String>> 
 
 pub(crate) fn is_supported_route(route: &ConnectionRoute) -> bool {
     match route {
-        ConnectionRoute::Direct | ConnectionRoute::JumpHost { .. } => true,
+        ConnectionRoute::Direct
+        | ConnectionRoute::JumpHost { .. }
+        | ConnectionRoute::BaotaPanel { .. } => true,
         ConnectionRoute::Bastion { web_luna, .. } => !web_luna,
-        ConnectionRoute::BaotaPanel { .. } => false,
     }
 }
 

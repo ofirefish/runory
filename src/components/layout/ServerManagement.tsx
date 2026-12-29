@@ -130,7 +130,7 @@ export function ServerManagement({ query, onQueryChange, onConnectProfile, onCre
       onDragPointerDown={(event) => drag.startDrag(event, profile.id)} dragging={drag.draggedId === profile.id} dragDisabled={drag.moving || loading || dialog !== null}
       onViewDetails={() => selectProfile(profile.id)}
       onCreateTunnel={!isBaota && !isJumpServerLuna && onCreateTunnel ? () => onCreateTunnel(profile.id) : undefined} tunnelLabel={t("tunnels.create")}
-      onOpenMcp={!isBaota && !isJumpServerLuna ? () => setDialog({ kind: "server-mcp", profile }) : undefined} mcpLabel={t("serverMcp.action")}
+      onOpenMcp={!isJumpServerLuna ? () => setDialog({ kind: "server-mcp", profile }) : undefined} mcpLabel={t("serverMcp.action")}
       mcpBadge={mcpStatuses[profile.id]?.enabled ? { ready: state === "connected" && !mcpStatuses[profile.id].tokenLocked, title: t(state === "connected" && !mcpStatuses[profile.id].tokenLocked ? "serverMcp.badgeReady" : "serverMcp.badgeStandby") } : undefined}
       pluginActions={hostMenus
         .filter((menu) => Boolean(menu.workflowId))
@@ -240,7 +240,7 @@ export function ServerManagement({ query, onQueryChange, onConnectProfile, onCre
       </div>
       {selectedProfile && <ServerProfileDetails profile={selectedProfile} groupName={groups.find((group) => group.id === selectedProfile.groupId)?.name ?? t("sidebar.ungrouped")}
         onCreateTunnel={onCreateTunnel ? () => onCreateTunnel(selectedProfile.id) : undefined}
-        onOpenMcp={selectedProfile.connectionRoute.type !== "baotaPanel" && !(selectedProfile.connectionRoute.type === "bastion" && selectedProfile.connectionRoute.provider === "jumpserver" && Boolean(selectedProfile.connectionRoute.webLuna)) ? () => setDialog({ kind: "server-mcp", profile: selectedProfile }) : undefined}
+        onOpenMcp={!(selectedProfile.connectionRoute.type === "bastion" && selectedProfile.connectionRoute.provider === "jumpserver" && Boolean(selectedProfile.connectionRoute.webLuna)) ? () => setDialog({ kind: "server-mcp", profile: selectedProfile }) : undefined}
         onClose={closeDetails} onConnect={() => onConnectProfile(selectedProfile.id)} onEdit={() => setDialog({ kind: "profile", profile: selectedProfile })} onDelete={() => setDialog({ kind: "delete-profile", profile: selectedProfile })} />}
     </div>
     {dialog?.kind === "group" && <GroupDialog group={dialog.group} onClose={() => setDialog(null)} />}
