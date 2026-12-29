@@ -46,6 +46,12 @@ export function Workspace({ visible = true, onSelectServer, titlebarTabsHost, on
   const selectedProfile = profiles.find((profile) => profile.id === selectedProfileId) ?? null;
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null;
   const activeProfile = profiles.find((profile) => profile.id === activeTab?.profileId) ?? null;
+  const inspectorProfile = activeProfile ?? selectedProfile;
+  const inspectorRoute = inspectorProfile?.connectionRoute;
+  const inspectorSupportsMcp =
+    inspectorRoute !== undefined &&
+    inspectorRoute.type !== "baotaPanel" &&
+    !(inspectorRoute.type === "bastion" && inspectorRoute.provider === "jumpserver" && Boolean(inspectorRoute.webLuna));
   const activeConnectionRoute = activeProfile?.connectionRoute;
   const activeJumpProfile = activeConnectionRoute?.type === "jumpHost"
     ? profiles.find((profile) => profile.id === activeConnectionRoute.profileId) ?? null
@@ -170,7 +176,7 @@ export function Workspace({ visible = true, onSelectServer, titlebarTabsHost, on
       </div>
       {/* ContextPanel owns its open/collapsed rail states; it must stay mounted
         so the collapsed rail remains clickable after hide. */}
-      {tabs.length > 0 && <ContextPanel profile={activeProfile ?? selectedProfile} jumpProfile={activeJumpProfile} sessionId={activeTab?.sessionId ?? null} state={activeTab?.state ?? "idle"} connected={Boolean(activeTab?.sessionId)} onNewTerminal={() => activeTab && !activeTab.sessionId ? openReconnectDialog(activeTab.id) : openConnectDialog()} onDisconnect={() => { if (activeTab) void disconnectTab(activeTab.id); }} onEdit={() => setEditProfile(true)} onOpenMcp={(activeProfile ?? selectedProfile)?.connectionRoute.type !== "baotaPanel" && !((activeProfile ?? selectedProfile)?.connectionRoute.type === "bastion" && (activeProfile ?? selectedProfile)?.connectionRoute.provider === "jumpserver" && Boolean((activeProfile ?? selectedProfile)?.connectionRoute.webLuna)) ? () => setMcpProfileOpen(true) : undefined} onResize={fitTerminals} onSelectServer={onSelectServer} />}
+      {tabs.length > 0 && <ContextPanel profile={inspectorProfile} jumpProfile={activeJumpProfile} sessionId={activeTab?.sessionId ?? null} state={activeTab?.state ?? "idle"} connected={Boolean(activeTab?.sessionId)} onNewTerminal={() => activeTab && !activeTab.sessionId ? openReconnectDialog(activeTab.id) : openConnectDialog()} onDisconnect={() => { if (activeTab) void disconnectTab(activeTab.id); }} onEdit={() => setEditProfile(true)} onOpenMcp={inspectorSupportsMcp ? () => setMcpProfileOpen(true) : undefined} onResize={fitTerminals} onSelectServer={onSelectServer} />}
     </div>
     <footer className="terminal-status-bar" aria-label={t("a11y.connectionStatus")}><span><i className={statusColor(activeTab?.state ?? "idle")} />{t(`status.${activeTab?.state ?? "idle"}`)}</span><span>{activeConnectionRoute?.type === "baotaPanel" ? "BT WebSSH" : activeConnectionRoute?.type === "bastion" && activeConnectionRoute.provider === "jumpserver" && activeConnectionRoute.webLuna ? "JumpServer Luna" : "SSH"}</span><span>UTF-8</span><span className="status-spacer" /><span>{activeProfile?.name ?? t("terminal.noActiveSession")}</span><span className="font-mono">xterm-256color</span></footer>
     {tabMenu && <WorkspaceTabMenu menu={tabMenu} onClose={() => setTabMenu(null)} onCopy={() => { const tab = tabs.find((candidate) => candidate.id === tabMenu.tabId); setTabMenu(null); if (tab) setDialog({ mode: "connect", profileId: tab.profileId, title: tab.title }); }} onRename={() => { setRenamingTabId(tabMenu.tabId); setTabMenu(null); }} onCloseTab={() => { const tabId = tabMenu.tabId; setTabMenu(null); void closeTab(tabId); }} />}
@@ -248,7 +254,7 @@ export function Workspace({ visible = true, onSelectServer, titlebarTabsHost, on
       : dialogProfile.connectionRoute.type === "jumpHost" && dialogJumpProfile
       ? <JumpConnectionDialog key={`${dialogProfile.id}:${dialogJumpProfile.id}`} profile={dialogProfile} jumpProfile={dialogJumpProfile} mode={dialog.mode} onClose={() => setDialog(null)} onConnect={(values) => { const tabId = dialog.tabId ?? crypto.randomUUID(); if (!dialog.tabId) setDialog({ ...dialog, tabId }); return openSession(values, tabId, dialog.mode === "reconnect", dialog.title); }} onTest={test} />
       : <ConnectionDialog key={dialogProfile.id} profile={dialogProfile} mode={dialog.mode} onClose={() => setDialog(null)} onConnect={(values) => { const tabId = dialog.tabId ?? crypto.randomUUID(); if (!dialog.tabId) setDialog({ ...dialog, tabId }); return openSession(values, tabId, dialog.mode === "reconnect", dialog.title); }} onTest={test} />}</Suspense>}
-    {editProfile && (activeProfile ?? selectedProfile) && <Suspense fallback={null}><ProfileDialog profile={activeProfile ?? selectedProfile ?? undefined} onClose={() => setEditProfile(false)} /></Suspense>}
-    {mcpProfileOpen && (activeProfile ?? selectedProfile) && <Suspense fallback={null}><ServerMcpDialog profile={(activeProfile ?? selectedProfile)!} onClose={() => setMcpProfileOpen(false)} onConnect={openConnectDialog} /></Suspense>}
+    {editProfile && inspectorProfile && <Suspense fallback={null}><ProfileDialog profile={inspectorProfile} onClose={() => setEditProfile(false)} /></Suspense>}
+    {mcpProfileOpen && inspectorProfile && <Suspense fallback={null}><ServerMcpDialog profile={inspectorProfile} onClose={() => setMcpProfileOpen(false)} onConnect={openConnectDialog} /></Suspense>}
   </main>;
 }

@@ -36,12 +36,10 @@ const PROFILES: ServerProfile[] = [
     username: "ops",
     groupId: null,
     authMethod: "privateKey",
-    keySource: null,
     connectionRoute: { type: "direct" },
     sortOrder: 0,
     createdAt: "2026-01-01T00:00:00Z",
     updatedAt: "2026-01-01T00:00:00Z",
-    lastConnectedAt: null,
   },
   {
     id: "223e4567-e89b-12d3-a456-426614174000",
@@ -51,12 +49,10 @@ const PROFILES: ServerProfile[] = [
     username: "ops",
     groupId: null,
     authMethod: "password",
-    keySource: null,
     connectionRoute: { type: "direct" },
     sortOrder: 1,
     createdAt: "2026-01-01T00:00:00Z",
     updatedAt: "2026-01-01T00:00:00Z",
-    lastConnectedAt: null,
   },
 ];
 

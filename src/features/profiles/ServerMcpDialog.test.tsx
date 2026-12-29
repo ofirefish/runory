@@ -35,12 +35,10 @@ const PROFILE: ServerProfile = {
   username: "ops",
   groupId: null,
   authMethod: "privateKey",
-  keySource: null,
   connectionRoute: { type: "direct" },
   sortOrder: 0,
   createdAt: "2026-01-01T00:00:00Z",
   updatedAt: "2026-01-01T00:00:00Z",
-  lastConnectedAt: null,
 };
 
 function makeStatus(overrides: Partial<ServerMcpEndpointStatus> = {}): ServerMcpEndpointStatus {
