@@ -1,9 +1,9 @@
-import { Cable, Puzzle, Server, Settings } from "lucide-react";
+import { Bot, Cable, Puzzle, Server, Settings } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Tooltip } from "../ui/tooltip";
 import { UserMenu } from "./UserMenu";
 
-export type PrimaryNavItem = "servers" | "sessions" | "tunnels" | "plugins";
+export type PrimaryNavItem = "servers" | "sessions" | "tunnels" | "mcp" | "plugins";
 export type PrimaryNavSelect = PrimaryNavItem | "settings";
 
 export function PrimaryNavigationRail({
@@ -25,6 +25,7 @@ export function PrimaryNavigationRail({
   const items = [
     { id: "servers" as const, icon: Server, label: t("sidebar.servers") },
     { id: "tunnels" as const, icon: Cable, label: t("tunnels.nav") },
+    { id: "mcp" as const, icon: Bot, label: t("serverMcp.nav") },
     { id: "plugins" as const, icon: Puzzle, label: t("plugins.nav") },
   ];
   return (

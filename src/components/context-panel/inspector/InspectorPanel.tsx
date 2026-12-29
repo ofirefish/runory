@@ -1,4 +1,4 @@
-import { ArrowRight, Edit3, Laptop, Plug, Power, Server, SquareTerminal } from "lucide-react";
+import { ArrowRight, Bot, Edit3, Laptop, Plug, Power, Server, SquareTerminal } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { JumpHostIndicator } from "../../../features/profiles/JumpHostIndicator";
 import type { ServerProfile } from "../../../types/domain";
@@ -10,7 +10,7 @@ import { Button } from "../../ui/button";
  * Inspector tab content — the previous ContextInspector body, now living
  * inside the shared right Context Panel (context.inspector styles reused).
  */
-export function InspectorPanel({ profile, jumpProfile, state, connected, onNewTerminal, onDisconnect, onEdit }: {
+export function InspectorPanel({ profile, jumpProfile, state, connected, onNewTerminal, onDisconnect, onEdit, onOpenMcp }: {
   profile: ServerProfile | null;
   jumpProfile: ServerProfile | null;
   state: SessionState;
@@ -18,6 +18,7 @@ export function InspectorPanel({ profile, jumpProfile, state, connected, onNewTe
   onNewTerminal: () => void;
   onDisconnect: () => void;
   onEdit: () => void;
+  onOpenMcp?: () => void;
 }) {
   const { t } = useTranslation();
   if (!profile) {
@@ -50,6 +51,7 @@ export function InspectorPanel({ profile, jumpProfile, state, connected, onNewTe
       <Button variant="secondary" onClick={onNewTerminal}>{connected ? <SquareTerminal size={15} /> : <Plug size={15} />}{connected ? t("terminal.newTab") : t("terminal.connect")}</Button>
       {connected && <Button variant="secondary" onClick={onDisconnect}><Power size={15} />{t("terminal.disconnect")}</Button>}
       <Button variant="secondary" onClick={onEdit}><Edit3 size={15} />{t("profile.editTitle")}</Button>
+      {onOpenMcp && <Button variant="secondary" onClick={onOpenMcp}><Bot size={15} />{t("serverMcp.action")}</Button>}
     </div></section>
   </div>;
 }

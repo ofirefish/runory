@@ -51,6 +51,7 @@ struct PreparedImportUpsert {
     password: Option<Zeroizing<String>>,
 }
 
+#[derive(Clone)]
 pub struct ProfileService {
     profiles: ProfileRepository,
     groups: GroupRepository,

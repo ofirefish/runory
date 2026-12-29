@@ -9,15 +9,18 @@ import { HostItem } from "../../features/profiles/HostItem";
 import { WorkflowExecutionDialog } from "../../features/plugins/components/WorkflowExecutionDialog";
 import { usePluginStore } from "../../features/plugins/store/pluginStore";
 import { ProfileDialog } from "../../features/profiles/ProfileDialog";
+import { ServerMcpDialog } from "../../features/profiles/ServerMcpDialog";
 import { CatalogImportDialog } from "../../features/profiles/CatalogImportDialog";
 import { filterProfiles } from "../../features/profiles/search";
 import { ServerProfileDetails } from "../../features/profiles/ServerProfileDetails";
 import { useProfileGroupDrag } from "../../features/profiles/use-profile-group-drag";
+import { listServerMcp } from "../../lib/tauri/server-mcp";
 import { useCatalogStore } from "../../stores/catalog-store";
 import { useSessionStore } from "../../stores/session-store";
 import { profileTimeMs } from "../../lib/profile-time";
 import type { HostGroup, ServerProfile } from "../../types/domain";
 import type { CatalogImportSource } from "../../types/import";
+import type { ServerMcpEndpointStatus } from "../../types/server-mcp";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
@@ -29,6 +32,7 @@ type DialogState =
   | { kind: "catalog-import"; source: CatalogImportSource }
   | { kind: "delete-group"; group: HostGroup }
   | { kind: "delete-profile"; profile: ServerProfile }
+  | { kind: "server-mcp"; profile: ServerProfile }
   | null;
 
 const IMPORT_SOURCES: CatalogImportSource[] = ["terminus", "openssh", "xshell", "securecrt", "mobaxterm"];
@@ -37,6 +41,7 @@ const IMPORT_SOURCES: CatalogImportSource[] = ["terminus", "openssh", "xshell", 
 export function ServerManagement({ query, onQueryChange, onConnectProfile, onCreateTunnel, onOpenSync = () => undefined, onOpenAuth = () => undefined }: { query: string; onQueryChange: (query: string) => void; onConnectProfile: (profileId: string) => void; onCreateTunnel?: (profileId: string) => void; onOpenSync?: () => void; onOpenAuth?: () => void }) {
   const { t } = useTranslation();
   const [dialog, setDialog] = useState<DialogState>(null);
+  const [mcpStatuses, setMcpStatuses] = useState<Record<string, ServerMcpEndpointStatus>>({});
   const [pluginWorkflow, setPluginWorkflow] = useState<{ pluginId: string; workflowId: string; hostId: string; sessionId?: string } | null>(null);
   const [importMenuOpen, setImportMenuOpen] = useState(false);
   const [filter, setFilter] = useState<"all" | "recent">("all");
@@ -56,6 +61,20 @@ export function ServerManagement({ query, onQueryChange, onConnectProfile, onCre
   useEffect(() => {
     void refreshHostMenus("linux", "x86_64");
   }, [refreshHostMenus]);
+  const refreshMcpStatuses = () => {
+    void listServerMcp()
+      .then((items) => {
+        const next: Record<string, ServerMcpEndpointStatus> = {};
+        for (const item of items) next[item.profileId] = item;
+        setMcpStatuses(next);
+      })
+      .catch(() => {
+        // Non-desktop or test environments without Tauri invoke remain clean.
+      });
+  };
+  useEffect(() => {
+    refreshMcpStatuses();
+  }, [profiles.length, sessionTabs.length]);
   const visibleProfiles = filterProfiles(groups, profiles, query);
   const ungroupedProfiles = visibleProfiles.filter((profile) => profile.groupId === null);
   const recentProfiles = visibleProfiles.filter((profile) => profile.lastConnectedAt).sort((left, right) => profileTimeMs(right.lastConnectedAt) - profileTimeMs(left.lastConnectedAt));
@@ -111,6 +130,8 @@ export function ServerManagement({ query, onQueryChange, onConnectProfile, onCre
       onDragPointerDown={(event) => drag.startDrag(event, profile.id)} dragging={drag.draggedId === profile.id} dragDisabled={drag.moving || loading || dialog !== null}
       onViewDetails={() => selectProfile(profile.id)}
       onCreateTunnel={!isBaota && !isJumpServerLuna && onCreateTunnel ? () => onCreateTunnel(profile.id) : undefined} tunnelLabel={t("tunnels.create")}
+      onOpenMcp={!isBaota && !isJumpServerLuna ? () => setDialog({ kind: "server-mcp", profile }) : undefined} mcpLabel={t("serverMcp.action")}
+      mcpBadge={mcpStatuses[profile.id]?.enabled ? { ready: state === "connected" && !mcpStatuses[profile.id].tokenLocked, title: t(state === "connected" && !mcpStatuses[profile.id].tokenLocked ? "serverMcp.badgeReady" : "serverMcp.badgeStandby") } : undefined}
       pluginActions={hostMenus
         .filter((menu) => Boolean(menu.workflowId))
         .map((menu) => ({
@@ -219,6 +240,7 @@ export function ServerManagement({ query, onQueryChange, onConnectProfile, onCre
       </div>
       {selectedProfile && <ServerProfileDetails profile={selectedProfile} groupName={groups.find((group) => group.id === selectedProfile.groupId)?.name ?? t("sidebar.ungrouped")}
         onCreateTunnel={onCreateTunnel ? () => onCreateTunnel(selectedProfile.id) : undefined}
+        onOpenMcp={selectedProfile.connectionRoute.type !== "baotaPanel" && !(selectedProfile.connectionRoute.type === "bastion" && selectedProfile.connectionRoute.provider === "jumpserver" && Boolean(selectedProfile.connectionRoute.webLuna)) ? () => setDialog({ kind: "server-mcp", profile: selectedProfile }) : undefined}
         onClose={closeDetails} onConnect={() => onConnectProfile(selectedProfile.id)} onEdit={() => setDialog({ kind: "profile", profile: selectedProfile })} onDelete={() => setDialog({ kind: "delete-profile", profile: selectedProfile })} />}
     </div>
     {dialog?.kind === "group" && <GroupDialog group={dialog.group} onClose={() => setDialog(null)} />}
@@ -226,6 +248,7 @@ export function ServerManagement({ query, onQueryChange, onConnectProfile, onCre
     {dialog?.kind === "catalog-import" && <CatalogImportDialog source={dialog.source} onClose={() => setDialog(null)} />}
     {dialog?.kind === "delete-group" && <ConfirmDialog title={t("group.deleteTitle")} description={t("group.deleteDescription", { name: dialog.group.name })} onConfirm={() => deleteGroup(dialog.group.id)} onClose={() => setDialog(null)} />}
     {dialog?.kind === "delete-profile" && <ConfirmDialog title={t("profile.deleteTitle")} description={sessionTabs.some((tab) => tab.profileId === dialog.profile.id && tab.sessionId) ? t("profile.deleteActiveDescription", { name: dialog.profile.name, count: sessionTabs.filter((tab) => tab.profileId === dialog.profile.id && tab.sessionId).length }) : t("profile.deleteDescription", { name: dialog.profile.name })} onConfirm={() => deleteProfile(dialog.profile.id)} onClose={() => setDialog(null)} />}
+    {dialog?.kind === "server-mcp" && <ServerMcpDialog profile={dialog.profile} onClose={() => { setDialog(null); refreshMcpStatuses(); }} onConnect={() => onConnectProfile(dialog.profile.id)} onUpdated={refreshMcpStatuses} />}
     {pluginWorkflow && (
       <WorkflowExecutionDialog
         open

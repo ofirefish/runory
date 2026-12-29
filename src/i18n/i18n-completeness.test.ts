@@ -50,6 +50,23 @@ describe("i18n resources", () => {
       "deployment.environmentSecurity",
       "deployment.confirmHint",
       "details.title",
+      "serverMcp.action",
+      "serverMcp.dialogTitle",
+      "serverMcp.enableLabel",
+      "serverMcp.persistTokenLabel",
+      "serverMcp.securityTitle",
+      "serverMcp.nav",
+      "serverMcp.pageTitle",
+      "serverMcp.agent.codex",
+      "serverMcp.agent.claudeCode",
+      "serverMcp.agent.cursor",
+      "serverMcp.agent.geminiCli",
+      "serverMcp.agent.opencode",
+      "serverMcp.customizationTitle",
+      "errors.MCP_SERVER_UNSUPPORTED_PLATFORM",
+      "errors.MCP_SERVER_PORT_INVALID",
+      "errors.MCP_SERVER_BIND_FAILED",
+      "errors.MCP_SERVER_UNSUPPORTED_ROUTE",
     ] as const;
     for (const key of keys) {
       expect(enUS[key]).toBeTruthy();

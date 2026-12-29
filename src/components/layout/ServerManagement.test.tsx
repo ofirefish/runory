@@ -86,7 +86,8 @@ describe("server catalog", () => {
     await click(".host-menu [role='menuitem']");
     expect(container.querySelector(".server-profile-details")?.textContent).toContain("host-0.example.test");
     expect(container.querySelector(".server-profile-actions button:nth-child(2)")?.textContent).toBe(i18n.t("common.edit"));
-    expect(container.querySelector(".server-profile-actions button:nth-child(3)")?.textContent).toBe(i18n.t("common.delete"));
+    expect(container.querySelector(".server-profile-actions button:nth-child(3)")?.textContent).toBe(i18n.t("serverMcp.action"));
+    expect(container.querySelector(".server-profile-actions button:nth-child(4)")?.textContent).toBe(i18n.t("common.delete"));
     expect(connect).not.toHaveBeenCalled();
     await click(`button[aria-label="${i18n.t("serverManagement.closeDetails")}"]`);
     expect(container.querySelector(".server-profile-details")).toBeNull();
@@ -111,7 +112,7 @@ describe("server catalog", () => {
     await click(".server-filter-switch button:last-child");
     expect(container.querySelectorAll(".host-item")).toHaveLength(4);
     expect(container.querySelector(".host-name")?.textContent).toBe("Server 3");
-    expect(container.querySelectorAll(".host-menu [role='menuitem']")).toHaveLength(12);
+    expect(container.querySelectorAll(".host-menu [role='menuitem']")).toHaveLength(16);
     await search("host-1");
     expect(container.querySelectorAll(".host-item")).toHaveLength(1);
     expect(container.querySelector(".host-name")?.textContent).toBe("Server 1");
@@ -136,7 +137,7 @@ describe("server catalog", () => {
     await click(".group-menu [role='menuitem']");
     expect(container.querySelector("[role='dialog']")?.getAttribute("data-group")).toBe("production");
     await click(".host-menu summary");
-    await click(".host-menu [role='menuitem']:nth-child(4)");
+    await click(".host-menu [role='menuitem']:nth-child(5)");
     expect(useCatalogStore.getState().reorderProfiles).toHaveBeenCalledWith("production", ["host-1", "host-0", ...profiles.slice(2, 12).map((profile) => profile.id)]);
   });
 

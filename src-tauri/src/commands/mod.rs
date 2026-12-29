@@ -17,6 +17,7 @@ pub mod import;
 pub mod known_hosts;
 pub mod operations;
 pub mod plugins;
+pub mod server_mcp;
 pub mod settings;
 pub mod sftp;
 pub mod ssh;

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -125,16 +126,17 @@ impl From<&SignedPolicyDecision> for DecisionCacheKey {
     }
 }
 
+#[derive(Clone)]
 pub struct CloudPolicyService {
-    assignments: RwLock<HashMap<Uuid, Uuid>>,
-    managed_organization: RwLock<Option<Uuid>>,
-    credentials: RwLock<HashMap<Uuid, CloudPolicyCredential>>,
-    cached_decisions: RwLock<HashMap<DecisionCacheKey, SignedPolicyDecision>>,
+    assignments: Arc<RwLock<HashMap<Uuid, Uuid>>>,
+    managed_organization: Arc<RwLock<Option<Uuid>>>,
+    credentials: Arc<RwLock<HashMap<Uuid, CloudPolicyCredential>>>,
+    cached_decisions: Arc<RwLock<HashMap<DecisionCacheKey, SignedPolicyDecision>>>,
     repository: JsonRepository<PersistedPolicyState>,
-    write_lock: Mutex<()>,
+    write_lock: Arc<Mutex<()>>,
     client: reqwest::Client,
     legacy_verifying_key: Option<[u8; 32]>,
-    verifying_keys: HashMap<String, [u8; 32]>,
+    verifying_keys: Arc<HashMap<String, [u8; 32]>>,
 }
 
 #[derive(Serialize)]
@@ -171,15 +173,15 @@ impl CloudPolicyService {
         verifying_keys: HashMap<String, [u8; 32]>,
     ) -> Self {
         Self {
-            assignments: RwLock::new(HashMap::new()),
-            managed_organization: RwLock::new(None),
-            credentials: RwLock::new(HashMap::new()),
-            cached_decisions: RwLock::new(HashMap::new()),
+            assignments: Arc::new(RwLock::new(HashMap::new())),
+            managed_organization: Arc::new(RwLock::new(None)),
+            credentials: Arc::new(RwLock::new(HashMap::new())),
+            cached_decisions: Arc::new(RwLock::new(HashMap::new())),
             repository,
-            write_lock: Mutex::new(()),
+            write_lock: Arc::new(Mutex::new(())),
             client: reqwest::Client::new(),
             legacy_verifying_key,
-            verifying_keys,
+            verifying_keys: Arc::new(verifying_keys),
         }
     }
 

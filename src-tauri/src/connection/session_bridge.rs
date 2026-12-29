@@ -173,6 +173,22 @@ impl BastionSessionBridge {
             .ok_or(AppError::SessionNotFound)
     }
 
+    /// Returns a currently live bastion session for the given profile without
+    /// initiating any background reconnection.
+    pub(crate) async fn active_session_for_profile(&self, profile_id: Uuid) -> Option<SessionId> {
+        let sessions = self.sessions.read().await;
+        sessions
+            .iter()
+            .find(|(_, session)| {
+                if session.profile_id != profile_id {
+                    return false;
+                }
+                let BastionConnection::SshInteractive { session: ssh } = &session.connection;
+                !ssh.client.is_closed()
+            })
+            .map(|(session_id, _)| *session_id)
+    }
+
     pub async fn sftp_open(&self, session_id: SessionId) -> AppResult<SftpDirectory> {
         let sftp_state = {
             let sessions = self.sessions.read().await;

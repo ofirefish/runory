@@ -285,6 +285,14 @@ pub enum AppError {
     PluginMarketplaceUnavailable,
     #[error("plugin marketplace hash mismatch")]
     PluginHashMismatch,
+    #[error("local server MCP is not supported on this platform")]
+    McpServerUnsupportedPlatform,
+    #[error("local server MCP port is invalid")]
+    McpServerPortInvalid,
+    #[error("local server MCP listener could not be bound")]
+    McpServerBindFailed,
+    #[error("this server route does not support local MCP")]
+    McpServerUnsupportedRoute,
     #[error("storage operation failed")]
     Storage,
 }
@@ -442,6 +450,10 @@ impl AppError {
             Self::PluginPlanStale => "PLUGIN_PLAN_STALE",
             Self::PluginMarketplaceUnavailable => "PLUGIN_MARKETPLACE_UNAVAILABLE",
             Self::PluginHashMismatch => "PLUGIN_HASH_MISMATCH",
+            Self::McpServerUnsupportedPlatform => "MCP_SERVER_UNSUPPORTED_PLATFORM",
+            Self::McpServerPortInvalid => "MCP_SERVER_PORT_INVALID",
+            Self::McpServerBindFailed => "MCP_SERVER_BIND_FAILED",
+            Self::McpServerUnsupportedRoute => "MCP_SERVER_UNSUPPORTED_ROUTE",
             Self::Storage => "STORAGE_ERROR",
         }
     }

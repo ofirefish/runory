@@ -278,6 +278,31 @@ impl CredentialService {
         }
     }
 
+    pub fn is_vault_unlocked(&self) -> bool {
+        self.vault.is_unlocked()
+    }
+
+    pub fn is_vault_initialized(&self) -> bool {
+        self.vault.is_initialized()
+    }
+
+    pub(crate) async fn get_stored_secret(
+        &self,
+        profile_id: Uuid,
+        kind: CredentialKind,
+    ) -> AppResult<Option<Zeroizing<String>>> {
+        self.ensure_unlocked()?;
+        let vault = Arc::clone(&self.vault);
+        match tokio::task::spawn_blocking(move || vault.get(profile_id, kind))
+            .await
+            .map_err(|_| AppError::VaultInvalid)?
+        {
+            Ok(secret) => Ok(Some(secret)),
+            Err(AppError::CredentialNotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn remember(
         &self,
         profile_id: Uuid,
@@ -329,6 +354,8 @@ impl CredentialService {
             self.forget(profile_id, CredentialKind::BaotaPanelPassword)
                 .await?;
             self.forget(profile_id, CredentialKind::JumpServerWebPassword)
+                .await?;
+            self.forget(profile_id, CredentialKind::ServerMcpToken)
                 .await?;
         }
         Ok(())

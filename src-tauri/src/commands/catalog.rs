@@ -89,11 +89,13 @@ pub async fn profile_delete(
     credentials: State<'_, CredentialService>,
     policies: State<'_, CloudPolicyService>,
     baota_auth: State<'_, crate::baota::BaotaAuthManager>,
+    server_mcp: State<'_, crate::mcp::ServerMcpService>,
 ) -> AppResult<()> {
     let profile = profiles.get(request.id).await?;
     credentials.prepare_profile_delete(request.id).await?;
     profiles.delete(request.id).await?;
     baota_auth.clear_profile(request.id).await;
+    server_mcp.cleanup_profile(request.id).await;
     if let Some(KeySource::Vault { key_id }) = profile.key_source {
         if let Err(error) = credentials.forget_private_key(key_id).await {
             tracing::warn!(key_id = %key_id, error_code = error.code(), "could not remove deleted profile private key from vault");

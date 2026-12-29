@@ -1,3 +1,6 @@
+use tokio::sync::watch;
+
+use crate::agent::transport::SessionTransport;
 use crate::domain::{
     AppError, AppResult, DiskUsage, ProcessInfo, ServerDashboard, ServiceHealth, ServiceStatus,
     SessionId,
@@ -40,6 +43,22 @@ impl DashboardService {
             .exec(
                 session_id,
                 RemoteCommand::script(METRICS_SCRIPT, Vec::new()),
+            )
+            .await?;
+        ensure_supported(&result)?;
+        parse_dashboard(&result.stdout)
+    }
+
+    pub(crate) async fn overview_with_transport(
+        transport: &dyn SessionTransport,
+        session_id: SessionId,
+    ) -> AppResult<ServerDashboard> {
+        let (_tx, cancel) = watch::channel(false);
+        let result = transport
+            .exec_cancellable(
+                session_id,
+                RemoteCommand::script(METRICS_SCRIPT, Vec::new()),
+                cancel,
             )
             .await?;
         ensure_supported(&result)?;

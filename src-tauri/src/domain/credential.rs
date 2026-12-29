@@ -26,6 +26,8 @@ pub enum CredentialKind {
     BaotaPanelPassword,
     /// Optional JumpServer web login password used only for same-origin Luna autofill.
     JumpServerWebPassword,
+    /// Persistent per-server local Streamable HTTP MCP Bearer token.
+    ServerMcpToken,
 }
 
 #[derive(Deserialize)]

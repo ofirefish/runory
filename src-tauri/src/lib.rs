@@ -78,7 +78,7 @@ use cloud::{
 use deployment::{DeploymentAppsRepository, DeploymentHistoryRepository, DeploymentService};
 use groups::{GroupRepository, GroupService};
 use known_hosts::{KnownHostRepository, KnownHostService};
-use mcp::{McpConfigRepository, McpGateway};
+use mcp::{McpConfigRepository, McpGateway, ServerMcpService};
 use operations::DockerRegistriesRepository;
 use policy::AgentPolicyService;
 use profiles::{ProfileRepository, ProfileService};
@@ -185,9 +185,11 @@ pub fn run() {
                 }
                 let auth = window.state::<baota::BaotaAuthManager>().inner().clone();
                 let sessions = window.state::<baota::BaotaSessionManager>().inner().clone();
+                let server_mcp = window.state::<ServerMcpService>().inner().clone();
                 tauri::async_runtime::spawn(async move {
                     auth.clear_all().await;
                     sessions.disconnect_all().await;
+                    server_mcp.shutdown().await;
                 });
             }
             _ => {}
@@ -250,12 +252,14 @@ pub fn run() {
             );
             app.manage(AgentRuntimeService::default());
             app.manage(AgentRuntimeV2Service::open(&data_directory)?);
-            app.manage(agent::audit::AgentAuditService::at_path(
+            let agent_audit = agent::audit::AgentAuditService::at_path(
                 data_directory.join("agent-v3-audit.json"),
-            ));
+            );
+            app.manage(agent_audit.clone());
             app.manage(agent::remediation_plan::RemediationPlanService::default());
             app.manage(ObservationCache::default());
             let agent_policy_for_plugins = agent_policy.clone();
+            let agent_policy_for_server_mcp = agent_policy.clone();
             app.manage(agent_policy);
             let incidents = IncidentService::at_path(data_directory.join("agentic-incidents.json"));
             tauri::async_runtime::block_on(incidents.load())?;
@@ -294,6 +298,8 @@ pub fn run() {
                 .state::<connection::BastionSessionBridge>()
                 .inner()
                 .clone();
+            let sessions_for_server_mcp = sessions.clone();
+            let bastion_for_server_mcp = bastion.clone();
             app.manage(Arc::new(
                 WorkflowExecutor::with_services(
                     Arc::clone(&plugin_registry),
@@ -344,17 +350,32 @@ pub fn run() {
             let cloud_policy =
                 CloudPolicyService::at_path(data_directory.join("cloud-policy-bindings.json"))?;
             tauri::async_runtime::block_on(cloud_policy.load())?;
+            let cloud_policy_for_server_mcp = cloud_policy.clone();
             app.manage(cloud_policy);
             app.manage(settings);
-            app.manage(ProfileService::new(
+            let profile_service = ProfileService::new(
                 profile_repository,
                 group_repository,
                 write_lock,
-            ));
+            );
+            let profile_service_for_server_mcp = profile_service.clone();
+            app.manage(profile_service);
             app.manage(KnownHostService::new(
                 known_host_repository,
                 Arc::new(Mutex::new(())),
             ));
+            let server_mcp = ServerMcpService::new(
+                data_directory.join("server-mcp.json"),
+                credentials.clone(),
+                profile_service_for_server_mcp,
+                sessions_for_server_mcp,
+                bastion_for_server_mcp,
+                agent_policy_for_server_mcp,
+                cloud_policy_for_server_mcp,
+                agent_audit,
+            );
+            tauri::async_runtime::block_on(server_mcp.load_and_start())?;
+            app.manage(server_mcp);
             app.manage(credentials);
             app.manage(UploadDirectoryHistoryService::at_path(
                 data_directory.join("upload-directory-history.json"),
@@ -456,6 +477,12 @@ pub fn run() {
             commands::agentic::agent_mcp_set_tool_enabled,
             commands::agentic::agent_mcp_set_enabled,
             commands::agentic::agent_mcp_remove,
+            commands::server_mcp::server_mcp_list,
+            commands::server_mcp::server_mcp_status,
+            commands::server_mcp::server_mcp_configure,
+            commands::server_mcp::server_mcp_rotate_token,
+            commands::server_mcp::server_mcp_reveal_token,
+            commands::server_mcp::server_mcp_update_port,
             commands::cloud_avatar::cloud_avatar_cache_get,
             commands::cloud_avatar::cloud_avatar_cache_store,
             commands::cloud_avatar::cloud_avatar_cache_remove,

@@ -801,17 +801,16 @@ fn valid_tool_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'))
 }
 fn valid_endpoint(value: &str) -> bool {
-    if value.len() > 2048
-        || value.contains('@')
-        || value.chars().any(char::is_control)
-    {
+    if value.len() > 2048 || value.contains('@') || value.chars().any(char::is_control) {
         return false;
     }
     if let Some(rest) = value.strip_prefix("stdio://") {
         // Desktop-only stdio MCP server command (program path/name without shell metacharacters).
         let program = rest.split_whitespace().next().unwrap_or("");
         return !program.is_empty()
-            && !rest.chars().any(|c| matches!(c, '|' | '&' | ';' | '`' | '$' | '<' | '>' | '\n' | '\r'));
+            && !rest
+                .chars()
+                .any(|c| matches!(c, '|' | '&' | ';' | '`' | '$' | '<' | '>' | '\n' | '\r'));
     }
     if value.chars().any(char::is_whitespace) {
         return false;

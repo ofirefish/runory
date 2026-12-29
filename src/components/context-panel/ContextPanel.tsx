@@ -29,7 +29,7 @@ function loadWidth(): number {
  * no session change, no reconnection. Panel visibility / width / active tab
  * persist to localStorage. UI preferences only — never LLM context or secrets.
  */
-export function ContextPanel({ profile, jumpProfile, sessionId, state, connected, onNewTerminal, onDisconnect, onEdit, onResize, onSelectServer }: {
+export function ContextPanel({ profile, jumpProfile, sessionId, state, connected, onNewTerminal, onDisconnect, onEdit, onOpenMcp, onResize, onSelectServer }: {
   profile: ServerProfile | null;
   jumpProfile: ServerProfile | null;
   sessionId: string | null;
@@ -38,6 +38,7 @@ export function ContextPanel({ profile, jumpProfile, sessionId, state, connected
   onNewTerminal: () => void;
   onDisconnect: () => void;
   onEdit: () => void;
+  onOpenMcp?: () => void;
   /** Fired continuously during width drag so Main Workspace (xterm) can fit. */
   onResize: () => void;
   onSelectServer: () => void;
@@ -138,7 +139,7 @@ export function ContextPanel({ profile, jumpProfile, sessionId, state, connected
         </div>
         <div className="context-panel-content" id="context-panel-content">
           <div className="context-panel-pane" hidden={tab !== "inspector"}>
-            <InspectorPanel profile={profile} jumpProfile={jumpProfile} state={state} connected={connected} onNewTerminal={onNewTerminal} onDisconnect={onDisconnect} onEdit={onEdit} />
+            <InspectorPanel profile={profile} jumpProfile={jumpProfile} state={state} connected={connected} onNewTerminal={onNewTerminal} onDisconnect={onDisconnect} onEdit={onEdit} onOpenMcp={onOpenMcp} />
           </div>
           {agentMounted && (
             <div className="context-panel-pane" hidden={tab !== "agent"}>

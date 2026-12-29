@@ -613,6 +613,19 @@ impl ServerSessionManager {
             .ok_or(AppError::SessionNotFound)
     }
 
+    /// Returns a currently live session for the given profile without opening or
+    /// reconnecting any SSH transport.
+    pub(crate) async fn active_session_for_profile(
+        &self,
+        profile_id: uuid::Uuid,
+    ) -> Option<SessionId> {
+        let sessions = self.sessions.read().await;
+        sessions
+            .iter()
+            .find(|(_, session)| session.profile_id == profile_id && !session.client.is_closed())
+            .map(|(session_id, _)| *session_id)
+    }
+
     /// Validates both immutable profile ownership and live transport state for
     /// an operation that is already bound to an exact session.
     pub(crate) async fn validate_profile_session(
